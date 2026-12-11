@@ -361,10 +361,8 @@ void indic_context_cursor_show(indic_context *context) {
     indic__unlock(&context->lock);
 }
 
-int indic_context_term_width(indic_context *context) {
-    int width = 80;
-    if (!context) return width;
-    indic__lock(&context->lock);
+static int indic__context_term_width_locked(const indic_context *context) {
+    int width = 0;
 #ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO i;
     HANDLE h = (HANDLE)_get_osfhandle(_fileno(indic__output_stream(context)));
@@ -375,6 +373,23 @@ int indic_context_term_width(indic_context *context) {
     if (ioctl(fileno(indic__output_stream(context)), TIOCGWINSZ, &w) == 0 && w.ws_col > 0)
         width = w.ws_col;
 #endif
+    if (width <= 0) {
+        const char *cols = getenv("COLUMNS");
+        if (cols && *cols) {
+            char *end = NULL;
+            long parsed = strtol(cols, &end, 10);
+            if (end != cols && *end == '\0' && parsed > 0 && parsed <= 10000)
+                width = (int)parsed;
+        }
+    }
+    return width > 0 ? width : 80;
+}
+
+int indic_context_term_width(indic_context *context) {
+    int width = 80;
+    if (!context) return width;
+    indic__lock(&context->lock);
+    width = indic__context_term_width_locked(context);
     indic__unlock(&context->lock);
     return width;
 }
@@ -445,21 +460,32 @@ int indic_progress_str(char *buf, size_t buf_size, double frac, int width) {
 void indic_context_progress(indic_context *context, double frac, int width) {
     char *buf;
     size_t buf_size;
+    int term_width, max_cols, max_bar;
     if (!context) return;
+    indic__lock(&context->lock);
+    term_width = indic__context_term_width_locked(context);
+    max_cols = term_width > 1 ? term_width - 1 : 1;
+    max_bar = max_cols > 7 ? max_cols - 7 : 1;
     if (width <= 0) {
-        width = indic_context_term_width(context) - 10;
-        if (width > 50) width = 50;
-        if (width < 10) width = 10;
+        width = max_bar > 50 ? 50 : max_bar;
+    } else if (context->ansi_on && width > max_bar) {
+        width = max_bar;
     }
     buf_size = indic_progress_str_size(width);
-    if (!buf_size) return;
-    buf = (char *)malloc(buf_size);
-    if (!buf) return;
-    if (indic_progress_str(buf, buf_size, frac, width) != 0) {
-        free(buf);
+    if (!buf_size) {
+        indic__unlock(&context->lock);
         return;
     }
-    indic__lock(&context->lock);
+    buf = (char *)malloc(buf_size);
+    if (!buf) {
+        indic__unlock(&context->lock);
+        return;
+    }
+    if (indic_progress_str(buf, buf_size, frac, width) != 0) {
+        free(buf);
+        indic__unlock(&context->lock);
+        return;
+    }
     indic__lock(&indic__output_lock);
     if (context->ansi_on) {
         fprintf(indic__output_stream(context), "\r\033[K%s", buf);
@@ -507,27 +533,103 @@ void indic_context_progress_update(indic_context *context, const char *label,
     indic_context_progress_update_ex(context, label, fraction, NULL);
 }
 
+static size_t indic__label_cols(const char *s) {
+    size_t cols = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    if (!p) return 0;
+    while (*p) {
+        if ((*p & 0xC0) != 0x80) cols++;
+        p++;
+    }
+    return cols;
+}
+
+static size_t indic__utf8_prefix_bytes(const char *s, size_t max_codepoints) {
+    size_t cols = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    if (!p || max_codepoints == 0) return 0;
+    while (*p) {
+        if ((*p & 0xC0) != 0x80) {
+            if (cols == max_codepoints) break;
+            cols++;
+        }
+        p++;
+    }
+    return (size_t)(p - (const unsigned char *)s);
+}
+
+static void indic__copy_sanitized(char *dst, const char *src, size_t len) {
+    size_t i;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (c < 0x20 || c == 0x7F) ? ' ' : (char)c;
+    }
+}
+
+static void indic__build_details(char *details, size_t details_size,
+                                 int show_elapsed, int show_eta,
+                                 double elapsed, double eta) {
+    char elapsed_text[48], eta_text[48];
+    details[0] = '\0';
+    if (show_elapsed) {
+        indic__format_duration(elapsed_text, sizeof elapsed_text, elapsed);
+        snprintf(details + strlen(details), details_size - strlen(details),
+                 " | elapsed %s", elapsed_text);
+    }
+    if (show_eta) {
+        indic__format_duration(eta_text, sizeof eta_text, eta);
+        snprintf(details + strlen(details), details_size - strlen(details),
+                 " | eta %s", eta_text);
+    }
+}
+
+static size_t indic__fit_label(const char *name, size_t label_cols,
+                               int label_budget, size_t *prefix_bytes,
+                               size_t *label_bytes, int *use_ellipsis,
+                               size_t *sep_bytes) {
+    *prefix_bytes = 0;
+    *label_bytes = 0;
+    *use_ellipsis = 0;
+    *sep_bytes = 0;
+    if (label_cols == 0 || label_budget <= 1) return 0;
+
+    {
+        size_t max_label_cols = (size_t)(label_budget - 1);
+        if (label_cols <= max_label_cols) {
+            *prefix_bytes = strlen(name);
+            *label_bytes = *prefix_bytes;
+            *sep_bytes = 1;
+            return label_cols + 1;
+        }
+        if (max_label_cols >= 4) {
+            *prefix_bytes = indic__utf8_prefix_bytes(name, max_label_cols - 3);
+            *label_bytes = *prefix_bytes + 3;
+            *use_ellipsis = 1;
+            *sep_bytes = 1;
+            return max_label_cols + 1;
+        }
+    }
+    return 0;
+}
+
 void indic_context_progress_update_ex(indic_context *context, const char *label,
                                       double fraction,
                                       const indic_progress_options *options) {
     const char *name = label ? label : "";
-    char elapsed_text[48], eta_text[48], details[128];
+    char details[128];
     char *line, *p;
-    size_t bar_size, line_size, name_size;
-    int width = 0, show_elapsed = 1, show_eta = 1;
+    size_t bar_size, line_size, details_bytes;
+    size_t label_cols, label_prefix_bytes = 0, label_bytes = 0, sep_bytes = 0;
+    int label_ellipsis = 0;
+    int req_width = 0, bar_width = 0, show_elapsed = 1, show_eta = 1;
     int indeterminate, complete, i, filled;
     double now, elapsed, eta = 0.0;
 
     if (!context) return;
     if (options) {
-        width = options->width;
+        req_width = options->width;
         show_elapsed = options->show_elapsed != 0;
         show_eta = options->show_eta != 0;
-    }
-    if (width <= 0) {
-        width = indic_context_term_width(context) - 10;
-        if (width > 50) width = 50;
-        if (width < 10) width = 10;
     }
     if (fraction != fraction) fraction = 0.0;
     indeterminate = fraction < 0.0;
@@ -541,27 +643,75 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
     }
     elapsed = now - context->progress_started_at;
     if (elapsed < 0.0) elapsed = 0.0;
+    if (indeterminate || fraction <= 0.0 || fraction >= 1.0) show_eta = 0;
+    if (show_eta) eta = elapsed * (1.0 - fraction) / fraction;
 
-    details[0] = '\0';
-    if (show_elapsed) {
-        indic__format_duration(elapsed_text, sizeof elapsed_text, elapsed);
-        snprintf(details + strlen(details), sizeof details - strlen(details),
-                 " | elapsed %s", elapsed_text);
-    }
-    if (!indeterminate && show_eta && fraction > 0.0 && fraction < 1.0) {
-        eta = elapsed * (1.0 - fraction) / fraction;
-        indic__format_duration(eta_text, sizeof eta_text, eta);
-        snprintf(details + strlen(details), sizeof details - strlen(details),
-                 " | eta %s", eta_text);
+    indic__build_details(details, sizeof details, show_elapsed, show_eta,
+                         elapsed, eta);
+
+    label_cols = indic__label_cols(name);
+    if (context->ansi_on) {
+        int term_width = indic__context_term_width_locked(context);
+        int max_cols = term_width > 1 ? term_width - 1 : 1;
+        int bar_chrome = indeterminate ? 2 : 7;
+        int min_usable_bar = 4;
+        int avail, label_budget;
+        size_t used_label_cols;
+
+        details_bytes = strlen(details);
+        if (show_eta && bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
+            show_eta = 0;
+            indic__build_details(details, sizeof details, show_elapsed, 0,
+                                 elapsed, eta);
+            details_bytes = strlen(details);
+        }
+        if (show_elapsed && bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
+            show_elapsed = 0;
+            indic__build_details(details, sizeof details, 0, 0, elapsed, eta);
+            details_bytes = strlen(details);
+        }
+
+        avail = max_cols - bar_chrome - (int)details_bytes;
+        if (avail < 1) avail = 1;
+
+        if (req_width > 0) {
+            bar_width = req_width > avail ? avail : req_width;
+            label_budget = avail - bar_width;
+        } else {
+            int min_bar = avail < 10 ? avail : 10;
+            label_budget = avail - min_bar;
+        }
+        used_label_cols = indic__fit_label(name, label_cols, label_budget,
+                                           &label_prefix_bytes, &label_bytes,
+                                           &label_ellipsis, &sep_bytes);
+        if (req_width <= 0) {
+            int max_bar = avail < 50 ? avail : 50;
+            bar_width = avail - (int)used_label_cols;
+            if (bar_width > max_bar) bar_width = max_bar;
+            if (bar_width < 1) bar_width = 1;
+        }
+    } else {
+        details_bytes = strlen(details);
+        label_prefix_bytes = strlen(name);
+        label_bytes = label_prefix_bytes;
+        sep_bytes = label_bytes > 0 ? 1 : 0;
+        if (req_width > 0) {
+            bar_width = req_width;
+        } else {
+            int term_width = indic__context_term_width_locked(context);
+            bar_width = term_width - 10;
+            if (bar_width > 50) bar_width = 50;
+            if (bar_width < 10) bar_width = 10;
+        }
     }
 
-    bar_size = indic_progress_str_size(width);
-    name_size = strlen(name);
-    if (!bar_size || name_size > (size_t)-1 - bar_size - strlen(details) - 2) {
+    bar_size = indic_progress_str_size(bar_width);
+    if (!bar_size || bar_size > (size_t)-1 - details_bytes ||
+        label_bytes + sep_bytes > (size_t)-1 - bar_size - details_bytes) {
         indic__unlock(&context->lock);
         return;
     }
-    line_size = name_size + (name_size ? 1 : 0) + bar_size + strlen(details);
+    line_size = label_bytes + sep_bytes + bar_size + details_bytes;
     line = (char *)malloc(line_size);
     if (!line) {
         indic__unlock(&context->lock);
@@ -569,15 +719,19 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
     }
 
     p = line;
-    if (name_size) {
-        memcpy(p, name, name_size);
-        p += name_size;
+    if (label_bytes) {
+        indic__copy_sanitized(p, name, label_prefix_bytes);
+        p += label_prefix_bytes;
+        if (label_ellipsis) {
+            memcpy(p, "...", 3);
+            p += 3;
+        }
         *p++ = ' ';
     }
     if (indeterminate) {
         *p++ = '[';
-        for (i = 0; i < width; i++) {
-            const char *glyph = i == context->progress_tick % width
+        for (i = 0; i < bar_width; i++) {
+            const char *glyph = i == context->progress_tick % bar_width
                 ? INDIC__FULL : INDIC__EMPTY;
             size_t glyph_size = strlen(glyph);
             memcpy(p, glyph, glyph_size);
@@ -586,9 +740,9 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
         *p++ = ']';
         context->progress_tick++;
     } else {
-        filled = (int)(fraction * width + 0.5);
+        filled = (int)(fraction * bar_width + 0.5);
         *p++ = '[';
-        for (i = 0; i < width; i++) {
+        for (i = 0; i < bar_width; i++) {
             const char *glyph = i < filled ? INDIC__FULL : INDIC__EMPTY;
             size_t glyph_size = strlen(glyph);
             memcpy(p, glyph, glyph_size);
@@ -598,7 +752,7 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
                  (int)(fraction * 100.0 + 0.5));
         p += strlen(p);
     }
-    memcpy(p, details, strlen(details) + 1);
+    memcpy(p, details, details_bytes + 1);
 
     complete = !indeterminate && fraction >= 1.0;
     indic__lock(&indic__output_lock);
