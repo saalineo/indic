@@ -41,7 +41,7 @@
 #else
   #include <unistd.h>
   #include <sys/ioctl.h>
-  #include <sys/time.h>
+  #include <time.h>
   #ifndef INDIC_ISATTY
     #define INDIC_ISATTY(f) isatty(fileno(f))
   #endif
@@ -199,17 +199,42 @@ static FILE *indic__output_stream(const indic_context *context) {
     return context && context->output ? context->output : stdout;
 }
 
+#ifdef _WIN32
+/* QueryPerformanceFrequency() only changes if the machine is rebooted, but
+ * the first call still needs to be published safely: a second thread must
+ * not observe a partially written value. The ready flag is read and written
+ * with interlocked operations, which are full barriers. */
+static LARGE_INTEGER indic__frequency;
+static volatile LONG indic__frequency_ready;
+static volatile int indic__frequency_lock;
+
+static void indic__ensure_frequency(void) {
+    if (InterlockedCompareExchange(&indic__frequency_ready, 1, 1)) return;
+    indic__lock(&indic__frequency_lock);
+    if (!indic__frequency_ready) {
+        LARGE_INTEGER frequency;
+        frequency.QuadPart = 0;
+        if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart) {
+            indic__frequency = frequency;
+            InterlockedExchange(&indic__frequency_ready, 1);
+        }
+    }
+    indic__unlock(&indic__frequency_lock);
+}
+#endif
+
 static double indic__now(void) {
 #ifdef _WIN32
-    static LARGE_INTEGER frequency;
     LARGE_INTEGER counter;
-    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    indic__ensure_frequency();
     QueryPerformanceCounter(&counter);
-    return frequency.QuadPart ? (double)counter.QuadPart / frequency.QuadPart : 0.0;
+    return indic__frequency.QuadPart
+               ? (double)counter.QuadPart / (double)indic__frequency.QuadPart
+               : 0.0;
 #else
-    struct timeval tv;
-    if (gettimeofday(&tv, NULL) != 0) return 0.0;
-    return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 #endif
 }
 
