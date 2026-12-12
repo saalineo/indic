@@ -220,7 +220,9 @@ UTF-8 code page for console handles when possible.
 
 For the default context, `indic_init()` registers cleanup that restores the
 cursor and any active styles at normal exit. On POSIX it also restores them
-after Ctrl+C using async-signal-safe writes.
+after SIGINT or SIGTERM using async-signal-safe writes, then re-raises the
+signal with its default action so the parent still sees termination by that
+signal. On Windows it registers a console control handler for Ctrl+C cleanup.
 
 Explicit contexts are cleaned up by `indic_context_destroy()`.
 
@@ -798,7 +800,9 @@ void indic_context_cursor_show(indic_context *context);
 
 - ANSI detection uses `isatty()` and `TERM`.
 - Progress timing uses `clock_gettime(CLOCK_MONOTONIC, ...)`.
-- Ctrl+C cleanup uses async-signal-safe `write()` and `_exit()`.
+- SIGINT/SIGTERM cleanup uses async-signal-safe `write()`, `signal()`,
+  `raise()`, and `_exit()`. The default action is restored and the signal is
+  re-raised, preserving the parent-visible wait status.
 - On glibc versions older than 2.17, linking may require `-lrt` for
   `clock_gettime()`.
 
@@ -807,6 +811,7 @@ void indic_context_cursor_show(indic_context *context);
 - `indic_init()` enables virtual-terminal processing for console handles when
   possible.
 - Console output is switched to UTF-8 so block glyphs render correctly.
+- A console control handler restores the cursor and resets styles on Ctrl+C.
 - Progress timing uses `QueryPerformanceCounter()`.
 - Redirected output is not a console; use runtime flags if the destination
   accepts ANSI.
@@ -846,7 +851,7 @@ make clean
 
 The standalone examples are listed in [`examples/`](../examples/). See
 [`tests/`](../tests/) for focused tests covering contexts, flags, progress
-layout, terminal detection, and threading.
+layout, terminal detection, threading, and signal cleanup.
 
 ## License
 

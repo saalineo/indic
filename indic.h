@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <errno.h>
 
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
@@ -48,6 +49,7 @@
   #include <unistd.h>
   #include <sys/ioctl.h>
   #include <time.h>
+  #include <sched.h>
   #ifndef INDIC_ISATTY
     #define INDIC_ISATTY(f) isatty(fileno(f))
   #endif
@@ -202,10 +204,10 @@ extern "C" {
 struct indic_context {
     FILE *output;
     int ansi_on;
-    int color_on;
+    volatile sig_atomic_t color_on;
     int initialized;
     unsigned flags;
-    int cursor_hidden;
+    volatile sig_atomic_t cursor_hidden;
     int spinner_tick;
     int progress_active;
     int progress_tick;
@@ -219,8 +221,10 @@ static struct indic_context indic__default_context = {
     NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0, 0, 0, 0, 0.0, 0
 };
 static int indic__default_cleanup_registered = 0;
-#ifndef _WIN32
-static int indic__output_fd = -1;
+#ifdef _WIN32
+static HANDLE indic__default_console = NULL;
+#else
+static volatile sig_atomic_t indic__output_fd = -1;
 #endif
 
 static void indic__lock(volatile int *lock) {
@@ -228,7 +232,8 @@ static void indic__lock(volatile int *lock) {
     while (InterlockedCompareExchange((volatile LONG *)lock, 1, 0) != 0)
         Sleep(0);
 #else
-    while (__sync_lock_test_and_set(lock, 1)) { }
+    while (__sync_lock_test_and_set(lock, 1))
+        sched_yield();
 #endif
 }
 
@@ -303,14 +308,42 @@ static void indic__default_cleanup(void) {
     indic__cleanup_context(&indic__default_context);
 }
 
-#ifndef _WIN32
-/* A signal handler may not call stdio, malloc, atexit cleanup, or signal().
- * write(2) and _exit(2) are async-signal-safe on POSIX. */
-static void indic__on_sigint(int sig) {
-    if (indic__output_fd >= 0 && indic__default_context.cursor_hidden)
-        (void)write(indic__output_fd, "\033[?25h", 6);
-    if (indic__output_fd >= 0 && indic__default_context.color_on)
-        (void)write(indic__output_fd, INDIC_RESET, 4);
+#ifdef _WIN32
+/* Console control handlers run on a separate thread.  Write directly to the
+ * cached console handle so cleanup does not depend on CRT or stdio state. */
+static BOOL WINAPI indic__on_console_ctrl(DWORD ctrl_type) {
+    DWORD written;
+    (void)ctrl_type;
+    if (indic__default_console) {
+        static const char cleanup[] = "\033[?25h" INDIC_RESET;
+        (void)WriteFile(indic__default_console, cleanup,
+                        (DWORD)(sizeof cleanup - 1), &written, NULL);
+    }
+    return FALSE; /* Let the default handler terminate the process. */
+}
+#else
+/* This handler may only use async-signal-safe functions: write(2),
+ * signal(2), raise(3), and _exit(2).  Restore the default action and re-raise
+ * so wait status still reports termination by the original signal rather than
+ * a normal exit with status 128 + sig. */
+static void indic__on_termination(int sig) {
+    int saved_errno = errno;
+    if (indic__output_fd >= 0) {
+        if (indic__default_context.cursor_hidden) {
+            (void)write(indic__output_fd, "\033[?25h", 6);
+            indic__default_context.cursor_hidden = 0;
+        }
+        if (indic__default_context.color_on)
+            (void)write(indic__output_fd, INDIC_RESET, 4);
+    }
+    if (signal(sig, SIG_DFL) == SIG_ERR)
+        _exit(128 + sig);
+    if (raise(sig) == 0) {
+        /* The signal is blocked while this handler runs, so a successful
+         * raise leaves it pending until the handler returns. */
+        errno = saved_errno;
+        return;
+    }
     _exit(128 + sig);
 }
 #endif
@@ -391,12 +424,15 @@ int indic_context_init(indic_context *context) {
     if (terminal) {
         HANDLE h = (HANDLE)_get_osfhandle(_fileno(output));
         DWORD mode = 0;
-        if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode) ||
+        int is_console = h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode);
+        if (!is_console ||
             !SetConsoleMode(h, mode | 0x0004 /* VIRTUAL_TERMINAL_PROCESSING */)) {
             if (!force_tty) terminal = 0;
         } else {
             SetConsoleOutputCP(65001); /* UTF-8 */
         }
+        if (context == &indic__default_context && terminal && is_console)
+            indic__default_console = h;
     }
 #endif
     context->ansi_on = terminal;
@@ -499,8 +535,14 @@ int indic_init(void) {
     if (!indic__default_cleanup_registered) {
         indic__default_cleanup_registered = 1;
         atexit(indic__default_cleanup);
-#ifndef _WIN32
-        if (indic__output_fd >= 0) signal(SIGINT, indic__on_sigint);
+#ifdef _WIN32
+        if (indic__default_console)
+            (void)SetConsoleCtrlHandler(indic__on_console_ctrl, TRUE);
+#else
+        if (indic__output_fd >= 0) {
+            (void)signal(SIGINT, indic__on_termination);
+            (void)signal(SIGTERM, indic__on_termination);
+        }
 #endif
     }
     indic__unlock(&indic__output_lock);
