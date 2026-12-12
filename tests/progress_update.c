@@ -183,6 +183,36 @@ int main(void) {
         fclose(stream);
     }
 
+    /* Wide explicit widths use the heap fallback without losing data. */
+    {
+        FILE *stream = tmpfile();
+        indic_context *ctx;
+        char wide[4096];
+        size_t n;
+
+        assert(setenv("COLUMNS", "2000", 1) == 0);
+        assert(stream != NULL);
+        ctx = indic_context_create(stream);
+        assert(ctx != NULL);
+        assert(indic_context_init(ctx) == 1);
+
+        options.width = 500;
+        options.show_eta = 0;
+        indic_context_progress(ctx, 0.5, 500);
+        indic_context_progress_update_ex(ctx, "Wide", 0.5, &options);
+
+        fflush(stream);
+        rewind(stream);
+        n = fread(wide, 1, sizeof wide - 1, stream);
+        wide[n] = '\0';
+        assert(strlen(wide) > 2000);
+        assert(strstr(wide, "Wide [") != NULL);
+        assert(strstr(wide, " 50%") != NULL);
+
+        indic_context_destroy(ctx);
+        fclose(stream);
+    }
+
     assert(unsetenv("COLUMNS") == 0);
     return 0;
 }

@@ -197,6 +197,8 @@ void indic_spinner_done(const char *msg);
 #ifndef INDIC_IMPLEMENTATION_INCLUDED
 #define INDIC_IMPLEMENTATION_INCLUDED
 
+#define INDIC__STACK_LINE 256
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -484,6 +486,21 @@ void indic_context_cursor_show(indic_context *context) {
     indic__unlock(&context->lock);
 }
 
+static int indic__env_term_width(void) {
+    const char *cols = getenv("COLUMNS");
+    char *end = NULL;
+    long parsed;
+
+    if (!cols) return 0;
+    while (*cols == ' ' || *cols == '\t') cols++;
+    if (*cols == '\0') return 0;
+    parsed = strtol(cols, &end, 10);
+    while (*end == ' ' || *end == '\t') end++;
+    if (end == cols || *end != '\0' || parsed <= 0 || parsed > 10000)
+        return 0;
+    return (int)parsed;
+}
+
 static int indic__context_term_width_locked(const indic_context *context) {
     int width = 0;
 #ifdef _WIN32
@@ -496,21 +513,16 @@ static int indic__context_term_width_locked(const indic_context *context) {
     if (ioctl(fileno(indic__output_stream(context)), TIOCGWINSZ, &w) == 0 && w.ws_col > 0)
         width = w.ws_col;
 #endif
-    if (width <= 0) {
-        const char *cols = getenv("COLUMNS");
-        if (cols && *cols) {
-            char *end = NULL;
-            long parsed = strtol(cols, &end, 10);
-            if (end != cols && *end == '\0' && parsed > 0 && parsed <= 10000)
-                width = (int)parsed;
-        }
-    }
+    if (width <= 0) width = indic__env_term_width();
     return width > 0 ? width : 80;
 }
 
 int indic_context_term_width(indic_context *context) {
-    int width = 80;
-    if (!context) return width;
+    int width;
+    if (!context) {
+        width = indic__env_term_width();
+        return width > 0 ? width : 80;
+    }
     indic__lock(&context->lock);
     width = indic__context_term_width_locked(context);
     indic__unlock(&context->lock);
@@ -618,7 +630,8 @@ int indic_progress_str(char *buf, size_t buf_size, double frac, int width) {
 }
 
 void indic_context_progress(indic_context *context, double frac, int width) {
-    char *buf;
+    char stack_buf[INDIC__STACK_LINE];
+    char *buf = stack_buf;
     size_t buf_size;
     int term_width, max_cols, max_bar;
     if (!context) return;
@@ -636,13 +649,15 @@ void indic_context_progress(indic_context *context, double frac, int width) {
         indic__unlock(&context->lock);
         return;
     }
-    buf = (char *)malloc(buf_size);
-    if (!buf) {
-        indic__unlock(&context->lock);
-        return;
+    if (buf_size > sizeof stack_buf) {
+        buf = (char *)malloc(buf_size);
+        if (!buf) {
+            indic__unlock(&context->lock);
+            return;
+        }
     }
     if (indic__progress_str(buf, buf_size, frac, width, context->flags) != 0) {
-        free(buf);
+        if (buf != stack_buf) free(buf);
         indic__unlock(&context->lock);
         return;
     }
@@ -656,7 +671,7 @@ void indic_context_progress(indic_context *context, double frac, int width) {
     }
     indic__unlock(&indic__output_lock);
     indic__unlock(&context->lock);
-    free(buf);
+    if (buf != stack_buf) free(buf);
 }
 
 void indic_progress(double frac, int width) {
@@ -777,7 +792,8 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
                                       const indic_progress_options *options) {
     const char *name = label ? label : "";
     char details[128];
-    char *line, *p;
+    char line_stack[INDIC__STACK_LINE];
+    char *line = line_stack, *p;
     size_t bar_size, line_size, details_bytes;
     size_t label_cols, label_prefix_bytes = 0, label_bytes = 0, sep_bytes = 0;
     int label_ellipsis = 0;
@@ -872,10 +888,12 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
         return;
     }
     line_size = label_bytes + sep_bytes + bar_size + details_bytes;
-    line = (char *)malloc(line_size);
-    if (!line) {
-        indic__unlock(&context->lock);
-        return;
+    if (line_size > sizeof line_stack) {
+        line = (char *)malloc(line_size);
+        if (!line) {
+            indic__unlock(&context->lock);
+            return;
+        }
     }
 
     p = line;
@@ -925,7 +943,7 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
         fflush(indic__output_stream(context));
     }
     indic__unlock(&indic__output_lock);
-    free(line);
+    if (line != line_stack) free(line);
     if (complete) indic__context_progress_reset_locked(context);
     indic__unlock(&context->lock);
 }
