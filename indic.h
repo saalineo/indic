@@ -15,6 +15,12 @@
  *     INDIC_FORCE_TTY    assume the selected output accepts ANSI controls
  *     INDIC_FORCE_COLOR  emit styles even when ANSI controls are unavailable
  *
+ * The options above only select compile-time defaults for the translation
+ * unit that owns the implementation.  When indic is built as a separate
+ * library (for example the CMake target), select the same options at runtime
+ * before initialization:
+ *     indic_set_flags(INDIC_FLAG_ASCII | INDIC_FLAG_FORCE_TTY);
+ *
  * License: MIT (see LICENSE)
  */
 #ifndef INDIC_H
@@ -66,9 +72,42 @@ extern "C" {
 
 typedef struct indic_context indic_context;
 
+/*
+ * Runtime configuration flags.  They must be set before initialization.
+ * INDIC_FLAG_DEFAULT mirrors the INDIC_ASCII/INDIC_FORCE_TTY/INDIC_FORCE_COLOR
+ * macros of the translation unit that includes this header.  Setting flags
+ * replaces the defaults; combine them with INDIC_FLAG_DEFAULT to preserve the
+ * compile-time choices.
+ */
+#define INDIC_FLAG_NONE        0u
+#define INDIC_FLAG_ASCII       (1u << 0)
+#define INDIC_FLAG_FORCE_TTY   (1u << 1)
+#define INDIC_FLAG_FORCE_COLOR (1u << 2)
+
+#ifdef INDIC_ASCII
+  #define INDIC__DEFAULT_ASCII INDIC_FLAG_ASCII
+#else
+  #define INDIC__DEFAULT_ASCII INDIC_FLAG_NONE
+#endif
+#ifdef INDIC_FORCE_TTY
+  #define INDIC__DEFAULT_TTY INDIC_FLAG_FORCE_TTY
+#else
+  #define INDIC__DEFAULT_TTY INDIC_FLAG_NONE
+#endif
+#ifdef INDIC_FORCE_COLOR
+  #define INDIC__DEFAULT_COLOR INDIC_FLAG_FORCE_COLOR
+#else
+  #define INDIC__DEFAULT_COLOR INDIC_FLAG_NONE
+#endif
+
+#define INDIC_FLAG_DEFAULT \
+    (INDIC__DEFAULT_ASCII | INDIC__DEFAULT_TTY | INDIC__DEFAULT_COLOR)
+
 indic_context *indic_context_create(FILE *output);
 void indic_context_destroy(indic_context *context);
 int indic_context_set_output(indic_context *context, FILE *output);
+int indic_context_set_flags(indic_context *context, unsigned flags);
+unsigned indic_context_get_flags(indic_context *context);
 int indic_context_init(indic_context *context);
 const char *indic_context_style(indic_context *context, const char *s);
 void indic_context_cursor_hide(indic_context *context);
@@ -76,6 +115,8 @@ void indic_context_cursor_show(indic_context *context);
 int indic_context_term_width(indic_context *context);
 
 int indic_set_output(FILE *output);
+int indic_set_flags(unsigned flags);
+unsigned indic_get_flags(void);
 int indic_init(void);
 const char *indic_style(const char *s);
 void indic_cursor_hide(void);
@@ -85,6 +126,8 @@ void indic_cursor_show(void);
 int indic_term_width(void);
 
 // Progress bar
+/* Compile-time default glyphs.  At runtime, progress rendering follows
+ * INDIC_FLAG_ASCII instead of these macros. */
 #ifdef INDIC_ASCII
   #define INDIC__FULL  "#"
   #define INDIC__EMPTY "-"
@@ -161,6 +204,7 @@ struct indic_context {
     int ansi_on;
     int color_on;
     int initialized;
+    unsigned flags;
     int cursor_hidden;
     int spinner_tick;
     int progress_active;
@@ -171,8 +215,9 @@ struct indic_context {
 
 
 static volatile int indic__output_lock = 0;
-static struct indic_context indic__default_context = { NULL, 0, 0, 0, 0,
-                                                        0, 0, 0, 0.0, 0 };
+static struct indic_context indic__default_context = {
+    NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0, 0, 0, 0, 0.0, 0
+};
 static int indic__default_cleanup_registered = 0;
 #ifndef _WIN32
 static int indic__output_fd = -1;
@@ -274,7 +319,10 @@ indic_context *indic_context_create(FILE *output) {
     indic_context *context;
     if (!output) return NULL;
     context = (indic_context *)calloc(1, sizeof *context);
-    if (context) context->output = output;
+    if (context) {
+        context->output = output;
+        context->flags = INDIC_FLAG_DEFAULT;
+    }
     return context;
 }
 
@@ -296,20 +344,32 @@ int indic_context_set_output(indic_context *context, FILE *output) {
     return result;
 }
 
+int indic_context_set_flags(indic_context *context, unsigned flags) {
+    int result = -1;
+    if (!context) return -1;
+    indic__lock(&context->lock);
+    if (!context->initialized) {
+        context->flags = flags;
+        result = 0;
+    }
+    indic__unlock(&context->lock);
+    return result;
+}
+
+unsigned indic_context_get_flags(indic_context *context) {
+    unsigned flags;
+    if (!context) return INDIC_FLAG_NONE;
+    indic__lock(&context->lock);
+    flags = context->flags;
+    indic__unlock(&context->lock);
+    return flags;
+}
+
 int indic_context_init(indic_context *context) {
     FILE *output;
     const char *term;
     int terminal = 0;
-#ifdef INDIC_FORCE_TTY
-    const int force_tty = 1;
-#else
-    const int force_tty = 0;
-#endif
-#ifdef INDIC_FORCE_COLOR
-    const int force_color = 1;
-#else
-    const int force_color = 0;
-#endif
+    int force_tty, force_color;
 
     if (!context) return 0;
     indic__lock(&context->lock);
@@ -319,6 +379,8 @@ int indic_context_init(indic_context *context) {
         return terminal;
     }
     context->initialized = 1;
+    force_tty = (context->flags & INDIC_FLAG_FORCE_TTY) != 0;
+    force_color = (context->flags & INDIC_FLAG_FORCE_COLOR) != 0;
     output = indic__output_stream(context);
     term = getenv("TERM");
 
@@ -423,6 +485,14 @@ int indic_set_output(FILE *output) {
     return indic_context_set_output(&indic__default_context, output);
 }
 
+int indic_set_flags(unsigned flags) {
+    return indic_context_set_flags(&indic__default_context, flags);
+}
+
+unsigned indic_get_flags(void) {
+    return indic_context_get_flags(&indic__default_context);
+}
+
 int indic_init(void) {
     int result = indic_context_init(&indic__default_context);
     indic__lock(&indic__output_lock);
@@ -445,8 +515,21 @@ void indic_cursor_hide(void) { indic_context_cursor_hide(&indic__default_context
 void indic_cursor_show(void) { indic_context_cursor_show(&indic__default_context); }
 int indic_term_width(void) { return indic_context_term_width(&indic__default_context); }
 
-size_t indic_progress_str_size(int width) {
-    const size_t glyph_bytes = sizeof(INDIC__FULL) - 1;
+static const char *indic__progress_glyph(unsigned flags, int filled) {
+    if (flags & INDIC_FLAG_ASCII) return filled ? "#" : "-";
+    return filled ? "\xE2\x96\x88" : "\xE2\x96\x91";
+}
+
+static unsigned indic__default_flags(void) {
+    unsigned flags;
+    indic__lock(&indic__default_context.lock);
+    flags = indic__default_context.flags;
+    indic__unlock(&indic__default_context.lock);
+    return flags;
+}
+
+static size_t indic__progress_str_size(int width, unsigned flags) {
+    const size_t glyph_bytes = (flags & INDIC_FLAG_ASCII) ? 1u : 3u;
     size_t bar_width;
 
     if (width < 1) width = 1;
@@ -456,13 +539,18 @@ size_t indic_progress_str_size(int width) {
     return 8 + bar_width * glyph_bytes;
 }
 
-int indic_progress_str(char *buf, size_t buf_size, double frac, int width) {
+size_t indic_progress_str_size(int width) {
+    return indic__progress_str_size(width, indic__default_flags());
+}
+
+static int indic__progress_str(char *buf, size_t buf_size, double frac,
+                               int width, unsigned flags) {
     int i, filled;
     char *p;
     size_t needed;
 
     if (buf && buf_size) buf[0] = '\0';
-    needed = indic_progress_str_size(width);
+    needed = indic__progress_str_size(width, flags);
     if (!buf || !needed || buf_size < needed) return -1;
 
     p = buf;
@@ -472,7 +560,7 @@ int indic_progress_str(char *buf, size_t buf_size, double frac, int width) {
     filled = (int)(frac * width + 0.5);
     *p++ = '[';
     for (i = 0; i < width; i++) {
-        const char *s = i < filled ? INDIC__FULL : INDIC__EMPTY;
+        const char *s = indic__progress_glyph(flags, i < filled);
         size_t n = strlen(s);
         memcpy(p, s, n);
         p += n;
@@ -480,6 +568,11 @@ int indic_progress_str(char *buf, size_t buf_size, double frac, int width) {
     snprintf(p, buf_size - (size_t)(p - buf), "] %3d%%",
              (int)(frac * 100 + 0.5));
     return 0;
+}
+
+int indic_progress_str(char *buf, size_t buf_size, double frac, int width) {
+    return indic__progress_str(buf, buf_size, frac, width,
+                               indic__default_flags());
 }
 
 void indic_context_progress(indic_context *context, double frac, int width) {
@@ -496,7 +589,7 @@ void indic_context_progress(indic_context *context, double frac, int width) {
     } else if (context->ansi_on && width > max_bar) {
         width = max_bar;
     }
-    buf_size = indic_progress_str_size(width);
+    buf_size = indic__progress_str_size(width, context->flags);
     if (!buf_size) {
         indic__unlock(&context->lock);
         return;
@@ -506,7 +599,7 @@ void indic_context_progress(indic_context *context, double frac, int width) {
         indic__unlock(&context->lock);
         return;
     }
-    if (indic_progress_str(buf, buf_size, frac, width) != 0) {
+    if (indic__progress_str(buf, buf_size, frac, width, context->flags) != 0) {
         free(buf);
         indic__unlock(&context->lock);
         return;
@@ -730,7 +823,7 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
         }
     }
 
-    bar_size = indic_progress_str_size(bar_width);
+    bar_size = indic__progress_str_size(bar_width, context->flags);
     if (!bar_size || bar_size > (size_t)-1 - details_bytes ||
         label_bytes + sep_bytes > (size_t)-1 - bar_size - details_bytes) {
         indic__unlock(&context->lock);
@@ -756,8 +849,8 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
     if (indeterminate) {
         *p++ = '[';
         for (i = 0; i < bar_width; i++) {
-            const char *glyph = i == context->progress_tick % bar_width
-                ? INDIC__FULL : INDIC__EMPTY;
+            const char *glyph = indic__progress_glyph(
+                context->flags, i == context->progress_tick % bar_width);
             size_t glyph_size = strlen(glyph);
             memcpy(p, glyph, glyph_size);
             p += glyph_size;
@@ -768,7 +861,7 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
         filled = (int)(fraction * bar_width + 0.5);
         *p++ = '[';
         for (i = 0; i < bar_width; i++) {
-            const char *glyph = i < filled ? INDIC__FULL : INDIC__EMPTY;
+            const char *glyph = indic__progress_glyph(context->flags, i < filled);
             size_t glyph_size = strlen(glyph);
             memcpy(p, glyph, glyph_size);
             p += glyph_size;
