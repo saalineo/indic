@@ -23,6 +23,9 @@ Windows consoles when possible.
   automatic cleanup.
 - **Contexts and streams** — independent output streams and progress/spinner
   state per component, with serialized terminal writes for safe concurrent use.
+- **Multi-line progress manager** — `indic_multi` stacks concurrent progress
+  bars and spinners as live lines on one terminal, scrolling completed items
+  above the active region.
 - **Terminal awareness** — `isatty()`/`TERM` detection, `COLUMNS` fallback,
   and monotonic timing for elapsed time and ETA.
 - **Flexible integration** — header-only single-file use or a precompiled

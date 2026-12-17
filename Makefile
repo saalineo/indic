@@ -1,7 +1,7 @@
 CC     ?= gcc
 CXX    ?= g++
 FLAGS  = -Wall -Wextra -pedantic -O2
-EXAMPLE_NAMES = init colors conditional_style terminal_width progress progress_string spinner_frames spinner cursor ascii_progress
+EXAMPLE_NAMES = init colors conditional_style terminal_width progress progress_string spinner_frames spinner cursor ascii_progress multi
 EXAMPLE_BINS = $(addprefix example-,$(EXAMPLE_NAMES))
 
 all: demo test
@@ -11,10 +11,13 @@ demo: examples/demo.c indic.h
 
 examples: $(EXAMPLE_BINS)
 
+example-multi: examples/multi.c indic.h
+	$(CC) -std=c99 $(FLAGS) -pthread $< -o $@
+
 example-%: examples/%.c indic.h
 	$(CC) -std=c99 $(FLAGS) $< -o $@
 
-test: tests/test.c tests/context.c tests/progress_update.c tests/terminal_config.c tests/force_tty.c tests/force_color.c tests/runtime_flags.c tests/signal_cleanup.c indic.h
+test: tests/test.c tests/context.c tests/progress_update.c tests/terminal_config.c tests/force_tty.c tests/force_color.c tests/runtime_flags.c tests/signal_cleanup.c tests/multi.c indic.h
 	$(CC) -std=c99 $(FLAGS) tests/test.c -o test_c
 	$(CXX) -x c++ $(FLAGS) tests/test.c -o test_cpp
 	$(CC) -std=c99 $(FLAGS) tests/multifile_main.c tests/multifile_worker.c -o test_multifile_c
@@ -32,6 +35,8 @@ test: tests/test.c tests/context.c tests/progress_update.c tests/terminal_config
 	$(CC) -std=c99 $(FLAGS) tests/signal_cleanup.c -o test_signal_cleanup_c
 	$(CXX) -x c++ $(FLAGS) tests/signal_cleanup.c -o test_signal_cleanup_cpp
 	$(CC) -std=c99 $(FLAGS) -pthread tests/context.c -o test_context_c
+	$(CC) -std=c99 $(FLAGS) -pthread tests/multi.c -o test_multi_c
+	$(CXX) -x c++ $(FLAGS) -pthread tests/multi.c -o test_multi_cpp
 	./test_c
 	./test_cpp
 	./test_multifile_c
@@ -49,6 +54,8 @@ test: tests/test.c tests/context.c tests/progress_update.c tests/terminal_config
 	./test_signal_cleanup_c
 	./test_signal_cleanup_cpp
 	./test_context_c
+	./test_multi_c
+	./test_multi_cpp
 
 WINCC  ?= x86_64-w64-mingw32-gcc
 WINCXX ?= x86_64-w64-mingw32-g++
@@ -61,6 +68,6 @@ win:
 	$(WINCXX) -x c++ $(FLAGS) tests/multifile_main.c tests/multifile_worker.c -o test_multifile_cpp.exe
 
 clean:
-	rm -f demo $(EXAMPLE_BINS) test_c test_cpp test_multifile_c test_multifile_cpp test_terminal_config_c test_terminal_config_cpp test_force_tty_c test_force_tty_cpp test_force_color_c test_force_color_cpp test_progress_update_c test_progress_update_cpp test_runtime_flags_c test_runtime_flags_cpp test_signal_cleanup_c test_signal_cleanup_cpp test_context_c demo.exe test.exe test_cpp.exe test_multifile.exe test_multifile_cpp.exe
+	rm -f demo $(EXAMPLE_BINS) test_c test_cpp test_multifile_c test_multifile_cpp test_terminal_config_c test_terminal_config_cpp test_force_tty_c test_force_tty_cpp test_force_color_c test_force_color_cpp test_progress_update_c test_progress_update_cpp test_runtime_flags_c test_runtime_flags_cpp test_signal_cleanup_c test_signal_cleanup_cpp test_context_c test_multi_c test_multi_cpp demo.exe test.exe test_cpp.exe test_multifile.exe test_multifile_cpp.exe
 
 .PHONY: all examples test win clean

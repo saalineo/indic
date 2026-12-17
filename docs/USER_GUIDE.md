@@ -694,9 +694,10 @@ Calls that share one context are thread-safe. Indic serializes each complete
 terminal write across contexts, including contexts that target the same stream.
 This prevents interleaved escape sequences.
 
-It is not a multi-line terminal layout manager. Two live spinners writing to
-the same terminal still redraw the same line. Either give them separate
-streams, or manage their line layout in the application.
+It is not a multi-line terminal layout manager on its own: two standalone contexts
+writing to the same terminal still redraw the same line. Use `indic_multi`
+(see below) when you want stacked live progress bars or spinners on one
+terminal.
 
 Additional rules:
 
@@ -792,6 +793,35 @@ void indic_cursor_hide(void);
 void indic_cursor_show(void);
 void indic_context_cursor_hide(indic_context *context);
 void indic_context_cursor_show(indic_context *context);
+```
+
+### 10.6 Multi-line progress and spinners
+
+```c
+typedef struct indic_multi indic_multi;
+typedef int indic_multi_slot;
+
+#define INDIC_MULTI_INVALID_SLOT (-1)
+
+indic_multi *indic_multi_create(indic_context *context);
+void indic_multi_destroy(indic_multi *multi);
+indic_multi_slot indic_multi_add(indic_multi *multi, const char *initial_line);
+int indic_multi_remove(indic_multi *multi, indic_multi_slot slot);
+
+void indic_multi_progress_update(indic_multi *multi, indic_multi_slot slot,
+                                 const char *label, double fraction);
+void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot,
+                                    const char *label, double fraction,
+                                    const indic_progress_options *options);
+void indic_multi_progress_reset(indic_multi *multi, indic_multi_slot slot);
+
+void indic_multi_spinner_tick(indic_multi *multi, indic_multi_slot slot,
+                              const char *msg);
+void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot,
+                              const char *msg);
+
+void indic_multi_println(indic_multi *multi, const char *msg);
+void indic_multi_finish(indic_multi *multi);
 ```
 
 ## 11. Platform notes
