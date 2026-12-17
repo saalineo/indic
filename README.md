@@ -13,8 +13,10 @@ Windows consoles when possible.
 
 ## What it can do
 
-- **Colors and styles** — named foreground colors, bold, and dim, with
-  automatic disabling when output is redirected or `NO_COLOR` is set.
+- **Colors and styles** — foreground and background colors, bold, dim,
+  italic, underline, reverse, 256-color and 24-bit RGB helpers, and
+  `indic_printf()`/`indic_eprintf()`, with automatic disabling when output is
+  redirected or `NO_COLOR` is set.
 - **Simple progress bars** — fixed or terminal-fitted bars, with a clean
   plain-text fallback for logs.
 - **Rich progress updates** — labels, elapsed time, ETA, indeterminate

@@ -32,6 +32,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <signal.h>
 #include <errno.h>
@@ -59,16 +60,28 @@
 extern "C" {
 #endif
 
-#define INDIC_RESET    "\033[0m"
-#define INDIC_BOLD     "\033[1m"
-#define INDIC_DIM      "\033[2m"
-#define INDIC_RED      "\033[31m"
-#define INDIC_GREEN    "\033[32m"
-#define INDIC_YELLOW   "\033[33m"
-#define INDIC_BLUE     "\033[34m"
-#define INDIC_MAGENTA  "\033[35m"
-#define INDIC_CYAN     "\033[36m"
-#define INDIC_WHITE    "\033[37m"
+#define INDIC_RESET      "\033[0m"
+#define INDIC_BOLD       "\033[1m"
+#define INDIC_DIM        "\033[2m"
+#define INDIC_ITALIC     "\033[3m"
+#define INDIC_UNDERLINE  "\033[4m"
+#define INDIC_REVERSE    "\033[7m"
+#define INDIC_BLACK      "\033[30m"
+#define INDIC_RED        "\033[31m"
+#define INDIC_GREEN      "\033[32m"
+#define INDIC_YELLOW     "\033[33m"
+#define INDIC_BLUE       "\033[34m"
+#define INDIC_MAGENTA    "\033[35m"
+#define INDIC_CYAN       "\033[36m"
+#define INDIC_WHITE      "\033[37m"
+#define INDIC_BG_BLACK   "\033[40m"
+#define INDIC_BG_RED     "\033[41m"
+#define INDIC_BG_GREEN   "\033[42m"
+#define INDIC_BG_YELLOW  "\033[43m"
+#define INDIC_BG_BLUE    "\033[44m"
+#define INDIC_BG_MAGENTA "\033[45m"
+#define INDIC_BG_CYAN    "\033[46m"
+#define INDIC_BG_WHITE   "\033[47m"
 
 #define INDIC_PAINT(style, text) style text INDIC_RESET
 
@@ -112,6 +125,22 @@ int indic_context_set_flags(indic_context *context, unsigned flags);
 unsigned indic_context_get_flags(indic_context *context);
 int indic_context_init(indic_context *context);
 const char *indic_context_style(indic_context *context, const char *s);
+const char *indic_context_rgb(indic_context *context, int r, int g, int b);
+const char *indic_context_bg_rgb(indic_context *context, int r, int g, int b);
+const char *indic_context_color256(indic_context *context, int code);
+const char *indic_context_bg_color256(indic_context *context, int code);
+int indic_context_rgb_str(indic_context *context, char *buf, size_t buf_size,
+                          int r, int g, int b);
+int indic_context_bg_rgb_str(indic_context *context, char *buf, size_t buf_size,
+                             int r, int g, int b);
+int indic_context_color256_str(indic_context *context, char *buf,
+                               size_t buf_size, int code);
+int indic_context_bg_color256_str(indic_context *context, char *buf,
+                                  size_t buf_size, int code);
+int indic_context_vprintf(indic_context *context, const char *style,
+                          const char *fmt, va_list ap);
+int indic_context_printf(indic_context *context, const char *style,
+                         const char *fmt, ...);
 void indic_context_cursor_hide(indic_context *context);
 void indic_context_cursor_show(indic_context *context);
 int indic_context_term_width(indic_context *context);
@@ -121,6 +150,17 @@ int indic_set_flags(unsigned flags);
 unsigned indic_get_flags(void);
 int indic_init(void);
 const char *indic_style(const char *s);
+const char *indic_rgb(int r, int g, int b);
+const char *indic_bg_rgb(int r, int g, int b);
+const char *indic_color256(int code);
+const char *indic_bg_color256(int code);
+int indic_rgb_str(char *buf, size_t buf_size, int r, int g, int b);
+int indic_bg_rgb_str(char *buf, size_t buf_size, int r, int g, int b);
+int indic_color256_str(char *buf, size_t buf_size, int code);
+int indic_bg_color256_str(char *buf, size_t buf_size, int code);
+int indic_vprintf(const char *style, const char *fmt, va_list ap);
+int indic_printf(const char *style, const char *fmt, ...);
+int indic_eprintf(const char *style, const char *fmt, ...);
 void indic_cursor_hide(void);
 void indic_cursor_show(void);
 
@@ -241,13 +281,15 @@ struct indic_context {
     volatile sig_atomic_t cursor_hidden;
     int spinner_tick;
     struct indic__bar_state progress;
+    char color_ring[8][24];
+    unsigned color_ring_idx;
     volatile int lock;
 };
 
 
 static volatile int indic__output_lock = 0;
 static struct indic_context indic__default_context = {
-    NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0, 0, { 0, 0, 0.0 }, 0
+    NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0, 0, { 0, 0, 0.0 }, {{0}}, 0, 0
 };
 static int indic__default_cleanup_registered = 0;
 #ifdef _WIN32
@@ -487,6 +529,229 @@ const char *indic_context_style(indic_context *context, const char *s) {
     return result;
 }
 
+static int indic__clamp_byte(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return v;
+}
+
+static int indic__write_sgr_rgb(char *buf, size_t buf_size, int is_bg,
+                                int r, int g, int b) {
+    char tmp[24];
+    int n;
+    if (!buf || buf_size == 0) return -1;
+    n = snprintf(tmp, sizeof tmp, "\033[%d;2;%d;%d;%dm",
+                 is_bg ? 48 : 38,
+                 indic__clamp_byte(r),
+                 indic__clamp_byte(g),
+                 indic__clamp_byte(b));
+    if (n < 0 || (size_t)n >= buf_size) {
+        buf[0] = '\0';
+        return -1;
+    }
+    memcpy(buf, tmp, (size_t)n + 1);
+    return 0;
+}
+
+static int indic__write_sgr_256(char *buf, size_t buf_size, int is_bg, int code) {
+    char tmp[24];
+    int n;
+    if (!buf || buf_size == 0) return -1;
+    n = snprintf(tmp, sizeof tmp, "\033[%d;5;%dm",
+                 is_bg ? 48 : 38,
+                 indic__clamp_byte(code));
+    if (n < 0 || (size_t)n >= buf_size) {
+        buf[0] = '\0';
+        return -1;
+    }
+    memcpy(buf, tmp, (size_t)n + 1);
+    return 0;
+}
+
+static const char *indic__context_ring_rgb(indic_context *context, int is_bg,
+                                           int r, int g, int b) {
+    char *slot;
+    if (!context) return "";
+    indic__lock(&context->lock);
+    if (!context->color_on) {
+        indic__unlock(&context->lock);
+        return "";
+    }
+    slot = context->color_ring[context->color_ring_idx++ & 7u];
+    (void)indic__write_sgr_rgb(slot, 24, is_bg, r, g, b);
+    indic__unlock(&context->lock);
+    return slot;
+}
+
+static const char *indic__context_ring_256(indic_context *context, int is_bg,
+                                           int code) {
+    char *slot;
+    if (!context) return "";
+    indic__lock(&context->lock);
+    if (!context->color_on) {
+        indic__unlock(&context->lock);
+        return "";
+    }
+    slot = context->color_ring[context->color_ring_idx++ & 7u];
+    (void)indic__write_sgr_256(slot, 24, is_bg, code);
+    indic__unlock(&context->lock);
+    return slot;
+}
+
+const char *indic_context_rgb(indic_context *context, int r, int g, int b) {
+    return indic__context_ring_rgb(context, 0, r, g, b);
+}
+
+const char *indic_context_bg_rgb(indic_context *context, int r, int g, int b) {
+    return indic__context_ring_rgb(context, 1, r, g, b);
+}
+
+const char *indic_context_color256(indic_context *context, int code) {
+    return indic__context_ring_256(context, 0, code);
+}
+
+const char *indic_context_bg_color256(indic_context *context, int code) {
+    return indic__context_ring_256(context, 1, code);
+}
+
+int indic_context_rgb_str(indic_context *context, char *buf, size_t buf_size,
+                          int r, int g, int b) {
+    int color_on;
+    if (!buf || buf_size == 0) return -1;
+    if (!context) {
+        buf[0] = '\0';
+        return 0;
+    }
+    indic__lock(&context->lock);
+    color_on = context->color_on != 0;
+    indic__unlock(&context->lock);
+    if (!color_on) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return indic__write_sgr_rgb(buf, buf_size, 0, r, g, b);
+}
+
+int indic_context_bg_rgb_str(indic_context *context, char *buf, size_t buf_size,
+                             int r, int g, int b) {
+    int color_on;
+    if (!buf || buf_size == 0) return -1;
+    if (!context) {
+        buf[0] = '\0';
+        return 0;
+    }
+    indic__lock(&context->lock);
+    color_on = context->color_on != 0;
+    indic__unlock(&context->lock);
+    if (!color_on) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return indic__write_sgr_rgb(buf, buf_size, 1, r, g, b);
+}
+
+int indic_context_color256_str(indic_context *context, char *buf,
+                               size_t buf_size, int code) {
+    int color_on;
+    if (!buf || buf_size == 0) return -1;
+    if (!context) {
+        buf[0] = '\0';
+        return 0;
+    }
+    indic__lock(&context->lock);
+    color_on = context->color_on != 0;
+    indic__unlock(&context->lock);
+    if (!color_on) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return indic__write_sgr_256(buf, buf_size, 0, code);
+}
+
+int indic_context_bg_color256_str(indic_context *context, char *buf,
+                                  size_t buf_size, int code) {
+    int color_on;
+    if (!buf || buf_size == 0) return -1;
+    if (!context) {
+        buf[0] = '\0';
+        return 0;
+    }
+    indic__lock(&context->lock);
+    color_on = context->color_on != 0;
+    indic__unlock(&context->lock);
+    if (!color_on) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return indic__write_sgr_256(buf, buf_size, 1, code);
+}
+
+static int indic__vprintf_stream(indic_context *context, FILE *out,
+                                 const char *style, const char *fmt,
+                                 va_list ap) {
+    char stack_buf[INDIC__STACK_LINE];
+    char *msg = stack_buf;
+    va_list ap_copy;
+    int len, color_on;
+
+    if (!context || !out || !fmt) return -1;
+
+    va_copy(ap_copy, ap);
+    len = vsnprintf(stack_buf, sizeof stack_buf, fmt, ap_copy);
+    va_end(ap_copy);
+    if (len < 0) return -1;
+
+    if ((size_t)len >= sizeof stack_buf) {
+        msg = (char *)malloc((size_t)len + 1);
+        if (!msg) return -1;
+        va_copy(ap_copy, ap);
+        len = vsnprintf(msg, (size_t)len + 1, fmt, ap_copy);
+        va_end(ap_copy);
+        if (len < 0) {
+            free(msg);
+            return -1;
+        }
+    }
+
+    indic__lock(&context->lock);
+    color_on = context->color_on != 0;
+    indic__unlock(&context->lock);
+
+    indic__lock(&indic__output_lock);
+    if (color_on && style && *style) {
+        fputs(style, out);
+        fwrite(msg, 1, (size_t)len, out);
+        fputs(INDIC_RESET, out);
+    } else {
+        fwrite(msg, 1, (size_t)len, out);
+    }
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+
+    if (msg != stack_buf) free(msg);
+    return len;
+}
+
+int indic_context_vprintf(indic_context *context, const char *style,
+                          const char *fmt, va_list ap) {
+    FILE *out;
+    if (!context || !fmt) return -1;
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    indic__unlock(&context->lock);
+    return indic__vprintf_stream(context, out, style, fmt, ap);
+}
+
+int indic_context_printf(indic_context *context, const char *style,
+                         const char *fmt, ...) {
+    va_list ap;
+    int res;
+    va_start(ap, fmt);
+    res = indic_context_vprintf(context, style, fmt, ap);
+    va_end(ap);
+    return res;
+}
+
 void indic_context_cursor_hide(indic_context *context) {
     if (!context) return;
     indic__lock(&context->lock);
@@ -605,6 +870,60 @@ int indic_init(void) {
 
 const char *indic_style(const char *s) {
     return indic_context_style(&indic__default_context, s);
+}
+
+const char *indic_rgb(int r, int g, int b) {
+    return indic_context_rgb(&indic__default_context, r, g, b);
+}
+
+const char *indic_bg_rgb(int r, int g, int b) {
+    return indic_context_bg_rgb(&indic__default_context, r, g, b);
+}
+
+const char *indic_color256(int code) {
+    return indic_context_color256(&indic__default_context, code);
+}
+
+const char *indic_bg_color256(int code) {
+    return indic_context_bg_color256(&indic__default_context, code);
+}
+
+int indic_rgb_str(char *buf, size_t buf_size, int r, int g, int b) {
+    return indic_context_rgb_str(&indic__default_context, buf, buf_size, r, g, b);
+}
+
+int indic_bg_rgb_str(char *buf, size_t buf_size, int r, int g, int b) {
+    return indic_context_bg_rgb_str(&indic__default_context, buf, buf_size, r, g, b);
+}
+
+int indic_color256_str(char *buf, size_t buf_size, int code) {
+    return indic_context_color256_str(&indic__default_context, buf, buf_size, code);
+}
+
+int indic_bg_color256_str(char *buf, size_t buf_size, int code) {
+    return indic_context_bg_color256_str(&indic__default_context, buf, buf_size, code);
+}
+
+int indic_vprintf(const char *style, const char *fmt, va_list ap) {
+    return indic_context_vprintf(&indic__default_context, style, fmt, ap);
+}
+
+int indic_printf(const char *style, const char *fmt, ...) {
+    va_list ap;
+    int res;
+    va_start(ap, fmt);
+    res = indic_vprintf(style, fmt, ap);
+    va_end(ap);
+    return res;
+}
+
+int indic_eprintf(const char *style, const char *fmt, ...) {
+    va_list ap;
+    int res;
+    va_start(ap, fmt);
+    res = indic__vprintf_stream(&indic__default_context, stderr, style, fmt, ap);
+    va_end(ap);
+    return res;
 }
 
 void indic_cursor_hide(void) { indic_context_cursor_hide(&indic__default_context); }

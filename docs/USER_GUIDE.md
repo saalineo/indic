@@ -750,8 +750,42 @@ int indic_context_init(indic_context *context);
 ### 10.3 Styles and terminal information
 
 ```c
+/* Style macros: INDIC_RESET, INDIC_BOLD, INDIC_DIM, INDIC_ITALIC,
+ * INDIC_UNDERLINE, INDIC_REVERSE, INDIC_BLACK..INDIC_WHITE,
+ * INDIC_BG_BLACK..INDIC_BG_WHITE */
 const char *indic_style(const char *s);
 const char *indic_context_style(indic_context *context, const char *s);
+
+const char *indic_rgb(int r, int g, int b);
+const char *indic_bg_rgb(int r, int g, int b);
+const char *indic_color256(int code);
+const char *indic_bg_color256(int code);
+const char *indic_context_rgb(indic_context *context, int r, int g, int b);
+const char *indic_context_bg_rgb(indic_context *context, int r, int g, int b);
+const char *indic_context_color256(indic_context *context, int code);
+const char *indic_context_bg_color256(indic_context *context, int code);
+
+int indic_rgb_str(char *buf, size_t buf_size, int r, int g, int b);
+int indic_bg_rgb_str(char *buf, size_t buf_size, int r, int g, int b);
+int indic_color256_str(char *buf, size_t buf_size, int code);
+int indic_bg_color256_str(char *buf, size_t buf_size, int code);
+int indic_context_rgb_str(indic_context *context, char *buf, size_t buf_size,
+                          int r, int g, int b);
+int indic_context_bg_rgb_str(indic_context *context, char *buf, size_t buf_size,
+                             int r, int g, int b);
+int indic_context_color256_str(indic_context *context, char *buf,
+                               size_t buf_size, int code);
+int indic_context_bg_color256_str(indic_context *context, char *buf,
+                                  size_t buf_size, int code);
+
+int indic_printf(const char *style, const char *fmt, ...);
+int indic_eprintf(const char *style, const char *fmt, ...);
+int indic_vprintf(const char *style, const char *fmt, va_list ap);
+int indic_context_printf(indic_context *context, const char *style,
+                         const char *fmt, ...);
+int indic_context_vprintf(indic_context *context, const char *style,
+                          const char *fmt, va_list ap);
+
 int indic_term_width(void);
 int indic_context_term_width(indic_context *context);
 ```
