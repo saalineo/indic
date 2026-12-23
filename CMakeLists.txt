@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 
-project(indic VERSION 0.1.0 LANGUAGES C CXX)
+project(indic VERSION 1.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
