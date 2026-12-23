@@ -1,7 +1,7 @@
 # build outputs
 demo
-test_c
-test_cpp
+test_*
+example-*
 *.exe
 *.o
 *.obj
