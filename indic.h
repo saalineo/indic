@@ -207,12 +207,27 @@ typedef struct indic_progress_options {
 void indic_progress_update(const char *label, double fraction);
 void indic_progress_update_ex(const char *label, double fraction,
                               const indic_progress_options *options);
+void indic_progress_bytes(const char *label,
+                          unsigned long long done_bytes,
+                          unsigned long long total_bytes);
+void indic_progress_bytes_ex(const char *label,
+                             unsigned long long done_bytes,
+                             unsigned long long total_bytes,
+                             const indic_progress_options *options);
 void indic_progress_reset(void);
 void indic_context_progress_update(indic_context *context, const char *label,
                                    double fraction);
 void indic_context_progress_update_ex(indic_context *context, const char *label,
                                       double fraction,
                                       const indic_progress_options *options);
+void indic_context_progress_bytes(indic_context *context, const char *label,
+                                  unsigned long long done_bytes,
+                                  unsigned long long total_bytes);
+void indic_context_progress_bytes_ex(indic_context *context,
+                                     const char *label,
+                                     unsigned long long done_bytes,
+                                     unsigned long long total_bytes,
+                                     const indic_progress_options *options);
 void indic_context_progress_reset(indic_context *context);
 
 // Spinner
@@ -261,6 +276,16 @@ void indic_multi_progress_update(indic_multi *multi, indic_multi_slot slot,
 void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot,
                                     const char *label, double fraction,
                                     const indic_progress_options *options);
+void indic_multi_progress_bytes(indic_multi *multi, indic_multi_slot slot,
+                                const char *label,
+                                unsigned long long done_bytes,
+                                unsigned long long total_bytes);
+void indic_multi_progress_bytes_ex(indic_multi *multi,
+                                   indic_multi_slot slot,
+                                   const char *label,
+                                   unsigned long long done_bytes,
+                                   unsigned long long total_bytes,
+                                   const indic_progress_options *options);
 void indic_multi_progress_reset(indic_multi *multi, indic_multi_slot slot);
 int indic_multi_spinner_set_style(indic_multi *multi, indic_multi_slot slot,
                                   indic_spinner_style style);
@@ -303,6 +328,10 @@ struct indic__bar_state {
     int active;
     int tick;
     double started_at;
+    double last_at;
+    unsigned long long last_bytes;
+    double ema_rate;
+    int has_ema;
 };
 
 struct indic__spinner_state {
@@ -334,7 +363,7 @@ static volatile int indic__output_lock = 0;
 static struct indic_context indic__default_context = {
     NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0,
     { 0, 0, 0.0, 0.0, INDIC_SPINNER_LINE, NULL, 0 },
-    { 0, 0, 0.0 }, {{0}}, 0, 0
+    { 0, 0, 0.0, 0.0, 0ULL, 0.0, 0 }, {{0}}, 0, 0
 };
 static int indic__default_cleanup_registered = 0;
 #ifdef _WIN32
@@ -984,6 +1013,41 @@ static const char *indic__progress_glyph(unsigned flags, int filled) {
     return filled ? "\xE2\x96\x88" : "\xE2\x96\x91";
 }
 
+static char *indic__render_bar_cells(char *p, double frac, int width,
+                                     unsigned flags) {
+    static const char *const partials[7] = {
+        "\xE2\x96\x8F", /* 1/8 ▏ */
+        "\xE2\x96\x8E", /* 2/8 ▎ */
+        "\xE2\x96\x8D", /* 3/8 ▍ */
+        "\xE2\x96\x8C", /* 4/8 ▌ */
+        "\xE2\x96\x8B", /* 5/8 ▋ */
+        "\xE2\x96\x8A", /* 6/8 ▊ */
+        "\xE2\x96\x89"  /* 7/8 ▉ */
+    };
+    int total_eighths = (int)(frac * (double)width * 8.0 + 0.5);
+    int full_cells = total_eighths / 8;
+    int rem_eighths = total_eighths % 8;
+    int ascii = (flags & INDIC_FLAG_ASCII) != 0;
+    int i;
+
+    for (i = 0; i < width; i++) {
+        const char *s;
+        size_t n;
+        if (i < full_cells) {
+            s = indic__progress_glyph(flags, 1);
+        } else if (i == full_cells && rem_eighths > 0) {
+            s = ascii ? indic__progress_glyph(flags, rem_eighths >= 4)
+                      : partials[rem_eighths - 1];
+        } else {
+            s = indic__progress_glyph(flags, 0);
+        }
+        n = strlen(s);
+        memcpy(p, s, n);
+        p += n;
+    }
+    return p;
+}
+
 static unsigned indic__default_flags(void) {
     unsigned flags;
     indic__lock(&indic__default_context.lock);
@@ -1009,7 +1073,6 @@ size_t indic_progress_str_size(int width) {
 
 static int indic__progress_str(char *buf, size_t buf_size, double frac,
                                int width, unsigned flags) {
-    int i, filled;
     char *p;
     size_t needed;
 
@@ -1021,14 +1084,8 @@ static int indic__progress_str(char *buf, size_t buf_size, double frac,
     if (width < 1) width = 1;
     if (frac != frac || frac < 0) frac = 0; /* NaN and negative values */
     if (frac > 1) frac = 1;
-    filled = (int)(frac * width + 0.5);
     *p++ = '[';
-    for (i = 0; i < width; i++) {
-        const char *s = indic__progress_glyph(flags, i < filled);
-        size_t n = strlen(s);
-        memcpy(p, s, n);
-        p += n;
-    }
+    p = indic__render_bar_cells(p, frac, width, flags);
     snprintf(p, buf_size - (size_t)(p - buf), "] %3d%%",
              (int)(frac * 100 + 0.5));
     return 0;
@@ -1100,6 +1157,10 @@ static void indic__bar_reset(struct indic__bar_state *bar) {
     bar->active = 0;
     bar->tick = 0;
     bar->started_at = 0.0;
+    bar->last_at = 0.0;
+    bar->last_bytes = 0ULL;
+    bar->ema_rate = 0.0;
+    bar->has_ema = 0;
 }
 
 static void indic__context_progress_reset_locked(indic_context *context) {
@@ -1201,24 +1262,110 @@ static size_t indic__fit_label(const char *name, size_t label_cols,
     return 0;
 }
 
+struct indic__progress_bytes_info {
+    unsigned long long done;
+    unsigned long long total;
+};
+
+static void indic__format_bytes(char *buf, size_t buf_size, double bytes) {
+    static const char *const units[5] = { "B", "KB", "MB", "GB", "TB" };
+    int unit = 0;
+    double val;
+
+    if (bytes != bytes || bytes <= 0.0) {
+        snprintf(buf, buf_size, "0 B");
+        return;
+    }
+    if (bytes < 1024.0) {
+        snprintf(buf, buf_size, "%llu B", (unsigned long long)(bytes + 0.5));
+        return;
+    }
+    val = bytes;
+    while (val >= 1024.0 && unit < 4) {
+        val /= 1024.0;
+        unit++;
+    }
+    snprintf(buf, buf_size, "%.1f %s", val, units[unit]);
+}
+
+static void indic__build_bytes_details(char *details, size_t details_size,
+                                       int show_bytes, int show_rate,
+                                       int show_eta,
+                                       unsigned long long done_bytes,
+                                       unsigned long long total_bytes,
+                                       double rate, double eta) {
+    char done_text[32], total_text[32], rate_text[32], eta_text[48];
+    details[0] = '\0';
+    if (!show_bytes) return;
+    indic__format_bytes(done_text, sizeof done_text, (double)done_bytes);
+    if (total_bytes > 0ULL) {
+        indic__format_bytes(total_text, sizeof total_text, (double)total_bytes);
+        snprintf(details, details_size, " | %s / %s", done_text, total_text);
+    } else {
+        snprintf(details, details_size, " | %s", done_text);
+    }
+    if (show_rate) {
+        indic__format_bytes(rate_text, sizeof rate_text, rate);
+        snprintf(details + strlen(details), details_size - strlen(details),
+                 " | %s/s", rate_text);
+    }
+    if (show_eta) {
+        indic__format_duration(eta_text, sizeof eta_text, eta);
+        snprintf(details + strlen(details), details_size - strlen(details),
+                 " | eta %s", eta_text);
+    }
+}
+
+static void indic__update_bytes_ema(struct indic__bar_state *bar, double now,
+                                    unsigned long long done_bytes) {
+    double dt = now - bar->last_at;
+    double dbytes = done_bytes >= bar->last_bytes
+                        ? (double)(done_bytes - bar->last_bytes)
+                        : 0.0;
+    if (dt > 1e-6) {
+        const double tau = 2.0; /* 2-second EMA time constant */
+        double inst_rate = dbytes / dt;
+        double alpha = dt / (tau + dt);
+        if (!bar->has_ema) {
+            bar->ema_rate = inst_rate;
+            bar->has_ema = 1;
+        } else {
+            bar->ema_rate = alpha * inst_rate + (1.0 - alpha) * bar->ema_rate;
+        }
+        bar->last_at = now;
+        bar->last_bytes = done_bytes;
+    }
+}
+
 static char *indic__format_progress_line(
     struct indic__bar_state *bar, int ansi_on, unsigned flags, int term_width,
     const char *label, double fraction, const indic_progress_options *options,
+    const struct indic__progress_bytes_info *bytes_info,
     char *stack_buf, size_t stack_size, int *out_complete, size_t *out_len) {
     const char *name = label ? label : "";
-    char details[128];
+    char details[160];
     char *line = stack_buf, *p;
     size_t bar_size, line_size, details_bytes;
     size_t label_cols, label_prefix_bytes = 0, label_bytes = 0, sep_bytes = 0;
     int label_ellipsis = 0;
     int req_width = 0, bar_width = 0, show_elapsed = 1, show_eta = 1;
-    int indeterminate, complete, i, filled;
-    double now, elapsed, eta = 0.0;
+    int show_bytes = 1, show_rate = 1;
+    int indeterminate, complete, i;
+    double now, elapsed, rate = 0.0, eta = 0.0;
 
     if (options) {
         req_width = options->width;
         show_elapsed = options->show_elapsed != 0;
         show_eta = options->show_eta != 0;
+    }
+    if (bytes_info) {
+        if (bytes_info->total == 0ULL) {
+            fraction = INDIC_PROGRESS_INDETERMINATE;
+        } else if (bytes_info->done >= bytes_info->total) {
+            fraction = 1.0;
+        } else {
+            fraction = (double)bytes_info->done / (double)bytes_info->total;
+        }
     }
     if (fraction != fraction) fraction = 0.0;
     indeterminate = fraction < 0.0;
@@ -1228,14 +1375,40 @@ static char *indic__format_progress_line(
     if (!bar->active) {
         bar->active = 1;
         bar->started_at = now;
+        bar->last_at = now;
+        bar->last_bytes = bytes_info ? bytes_info->done : 0ULL;
+        bar->ema_rate = 0.0;
+        bar->has_ema = 0;
+    } else if (bytes_info) {
+        indic__update_bytes_ema(bar, now, bytes_info->done);
     }
     elapsed = now - bar->started_at;
     if (elapsed < 0.0) elapsed = 0.0;
     if (indeterminate || fraction <= 0.0 || fraction >= 1.0) show_eta = 0;
-    if (show_eta) eta = elapsed * (1.0 - fraction) / fraction;
 
-    indic__build_details(details, sizeof details, show_elapsed, show_eta,
-                         elapsed, eta);
+    if (bytes_info) {
+        if (bar->has_ema) {
+            rate = bar->ema_rate;
+        } else if (elapsed > 1e-6 && bytes_info->done > 0ULL) {
+            rate = (double)bytes_info->done / elapsed;
+        } else {
+            show_rate = 0;
+        }
+        if (rate <= 0.0) show_eta = 0;
+        if (show_eta) {
+            double remaining = bytes_info->total > bytes_info->done
+                                   ? (double)(bytes_info->total - bytes_info->done)
+                                   : 0.0;
+            eta = remaining / rate;
+        }
+        indic__build_bytes_details(details, sizeof details, show_bytes,
+                                   show_rate, show_eta, bytes_info->done,
+                                   bytes_info->total, rate, eta);
+    } else {
+        if (show_eta) eta = elapsed * (1.0 - fraction) / fraction;
+        indic__build_details(details, sizeof details, show_elapsed, show_eta,
+                             elapsed, eta);
+    }
 
     label_cols = indic__label_cols(name);
     if (ansi_on) {
@@ -1248,11 +1421,31 @@ static char *indic__format_progress_line(
         details_bytes = strlen(details);
         if (show_eta && bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
             show_eta = 0;
-            indic__build_details(details, sizeof details, show_elapsed, 0,
-                                 elapsed, eta);
+            if (bytes_info) {
+                indic__build_bytes_details(details, sizeof details, show_bytes,
+                                           show_rate, 0, bytes_info->done,
+                                           bytes_info->total, rate, eta);
+            } else {
+                indic__build_details(details, sizeof details, show_elapsed, 0,
+                                     elapsed, eta);
+            }
             details_bytes = strlen(details);
         }
-        if (show_elapsed && bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
+        if (bytes_info) {
+            if (show_rate && bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
+                show_rate = 0;
+                indic__build_bytes_details(details, sizeof details, show_bytes,
+                                           0, 0, bytes_info->done,
+                                           bytes_info->total, rate, eta);
+                details_bytes = strlen(details);
+            }
+            if (show_bytes && bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
+                show_bytes = 0;
+                details[0] = '\0';
+                details_bytes = 0;
+            }
+        } else if (show_elapsed &&
+                   bar_chrome + (int)details_bytes + min_usable_bar > max_cols) {
             show_elapsed = 0;
             indic__build_details(details, sizeof details, 0, 0, elapsed, eta);
             details_bytes = strlen(details);
@@ -1324,14 +1517,8 @@ static char *indic__format_progress_line(
         *p++ = ']';
         bar->tick++;
     } else {
-        filled = (int)(fraction * bar_width + 0.5);
         *p++ = '[';
-        for (i = 0; i < bar_width; i++) {
-            const char *glyph = indic__progress_glyph(flags, i < filled);
-            size_t glyph_size = strlen(glyph);
-            memcpy(p, glyph, glyph_size);
-            p += glyph_size;
-        }
+        p = indic__render_bar_cells(p, fraction, bar_width, flags);
         snprintf(p, line_size - (size_t)(p - line), "] %3d%%",
                  (int)(fraction * 100.0 + 0.5));
         p += strlen(p);
@@ -1346,9 +1533,10 @@ static char *indic__format_progress_line(
     return line;
 }
 
-void indic_context_progress_update_ex(indic_context *context, const char *label,
-                                      double fraction,
-                                      const indic_progress_options *options) {
+static void indic__context_progress_emit(
+    indic_context *context, const char *label, double fraction,
+    const indic_progress_options *options,
+    const struct indic__progress_bytes_info *bytes_info) {
     char line_stack[INDIC__STACK_LINE];
     char *line;
     int complete = 0;
@@ -1358,7 +1546,7 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
     line = indic__format_progress_line(
         &context->progress, context->ansi_on, context->flags,
         indic__context_term_width_locked(context), label, fraction, options,
-        line_stack, sizeof line_stack, &complete, NULL);
+        bytes_info, line_stack, sizeof line_stack, &complete, NULL);
     if (!line) {
         indic__unlock(&context->lock);
         return;
@@ -1378,6 +1566,30 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
     indic__unlock(&context->lock);
 }
 
+void indic_context_progress_update_ex(indic_context *context, const char *label,
+                                      double fraction,
+                                      const indic_progress_options *options) {
+    indic__context_progress_emit(context, label, fraction, options, NULL);
+}
+
+void indic_context_progress_bytes(indic_context *context, const char *label,
+                                  unsigned long long done_bytes,
+                                  unsigned long long total_bytes) {
+    indic_context_progress_bytes_ex(context, label, done_bytes, total_bytes,
+                                    NULL);
+}
+
+void indic_context_progress_bytes_ex(indic_context *context,
+                                     const char *label,
+                                     unsigned long long done_bytes,
+                                     unsigned long long total_bytes,
+                                     const indic_progress_options *options) {
+    struct indic__progress_bytes_info info;
+    info.done = done_bytes;
+    info.total = total_bytes;
+    indic__context_progress_emit(context, label, 0.0, options, &info);
+}
+
 void indic_progress_update(const char *label, double fraction) {
     indic_context_progress_update(&indic__default_context, label, fraction);
 }
@@ -1386,6 +1598,21 @@ void indic_progress_update_ex(const char *label, double fraction,
                               const indic_progress_options *options) {
     indic_context_progress_update_ex(&indic__default_context, label, fraction,
                                      options);
+}
+
+void indic_progress_bytes(const char *label,
+                          unsigned long long done_bytes,
+                          unsigned long long total_bytes) {
+    indic_context_progress_bytes(&indic__default_context, label, done_bytes,
+                                 total_bytes);
+}
+
+void indic_progress_bytes_ex(const char *label,
+                             unsigned long long done_bytes,
+                             unsigned long long total_bytes,
+                             const indic_progress_options *options) {
+    indic_context_progress_bytes_ex(&indic__default_context, label, done_bytes,
+                                    total_bytes, options);
 }
 
 static char *indic__strdup(const char *s) {
@@ -1936,9 +2163,10 @@ void indic_multi_progress_update(indic_multi *multi, indic_multi_slot slot_id,
     indic_multi_progress_update_ex(multi, slot_id, label, fraction, NULL);
 }
 
-void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot_id,
-                                    const char *label, double fraction,
-                                    const indic_progress_options *options) {
+static void indic__multi_progress_emit(
+    indic_multi *multi, indic_multi_slot slot_id, const char *label,
+    double fraction, const indic_progress_options *options,
+    const struct indic__progress_bytes_info *bytes_info) {
     int ansi_on = 0, term_width = 80, term_rows = 24;
     unsigned flags = INDIC_FLAG_NONE;
     char line_stack[INDIC__STACK_LINE];
@@ -1959,7 +2187,7 @@ void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot_id
     slot = &multi->slots[slot_id];
     line = indic__format_progress_line(
         &slot->bar, ansi_on, flags, term_width, label, fraction, options,
-        line_stack, sizeof line_stack, &complete, &line_len);
+        bytes_info, line_stack, sizeof line_stack, &complete, &line_len);
     if (!line) {
         indic__unlock(&multi->lock);
         return;
@@ -1982,6 +2210,32 @@ void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot_id
     }
     indic__unlock(&multi->lock);
     if (line != line_stack) free(line);
+}
+
+void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot_id,
+                                    const char *label, double fraction,
+                                    const indic_progress_options *options) {
+    indic__multi_progress_emit(multi, slot_id, label, fraction, options, NULL);
+}
+
+void indic_multi_progress_bytes(indic_multi *multi, indic_multi_slot slot_id,
+                                const char *label,
+                                unsigned long long done_bytes,
+                                unsigned long long total_bytes) {
+    indic_multi_progress_bytes_ex(multi, slot_id, label, done_bytes, total_bytes,
+                                  NULL);
+}
+
+void indic_multi_progress_bytes_ex(indic_multi *multi,
+                                   indic_multi_slot slot_id,
+                                   const char *label,
+                                   unsigned long long done_bytes,
+                                   unsigned long long total_bytes,
+                                   const indic_progress_options *options) {
+    struct indic__progress_bytes_info info;
+    info.done = done_bytes;
+    info.total = total_bytes;
+    indic__multi_progress_emit(multi, slot_id, label, 0.0, options, &info);
 }
 
 void indic_multi_progress_reset(indic_multi *multi, indic_multi_slot slot_id) {

@@ -543,10 +543,34 @@ indic_progress_reset();
 
 This clears the active progress state so the next update starts a fresh timer.
 
-### 7.4 Context versions
+### 7.4 Byte-rate progress and EMA ETA
+
+For downloads, copies, or streaming transfers, `indic_progress_bytes()`
+formats human-readable byte counts (`B`, `KB`, `MB`, `GB`, `TB`), throughput
+(`MB/s`), and an EMA-smoothed ETA that adapts to stalls and bursts:
+
+```c
+indic_progress_bytes("Downloading", done_bytes, total_bytes);
+```
+
+Example output:
+
+```text
+Downloading [███▌      ]  18% | 14.2 MB / 80.0 MB | 3.4 MB/s | eta 00:00:19
+```
+
+- Pass `total_bytes = 0` to render an indeterminate bar with total bytes
+  transferred and current throughput.
+- When `INDIC_ASCII` / `INDIC_FLAG_ASCII` is off, all progress bars render with
+  8-step fractional sub-character blocks (`▏▎▍▌▋▊▉█`) for smoother visual
+  updates.
+
+### 7.5 Context versions
 
 - `indic_context_progress_update(ctx, label, fraction)`
 - `indic_context_progress_update_ex(ctx, label, fraction, options)`
+- `indic_context_progress_bytes(ctx, label, done_bytes, total_bytes)`
+- `indic_context_progress_bytes_ex(ctx, label, done_bytes, total_bytes, options)`
 - `indic_context_progress_reset(ctx)`
 
 These behave like the default-context functions but use the context's stream
@@ -564,26 +588,48 @@ indic_spinner_done("Connected");
 ```
 
 - `indic_spinner_tick()` redraws a spinner frame only when ANSI controls are
-  available.
-- `indic_spinner_done()` prints a completion line in both ANSI and plain mode.
-- The spinner state is per context.
+  available, and auto-throttles redraws to at most 20 FPS by default so tight
+  loops do not flicker or bottleneck on I/O.
+- `indic_spinner_done()`, `indic_spinner_fail()`, and `indic_spinner_warn()`
+  print a completion line immediately in both ANSI (`✔` green, `✘` red, `!`
+  yellow) and plain mode (`done:`, `fail:`, `warn:`), and reset spinner state.
+- The spinner style, frame counter, and throttle rate are per context.
 
-A typical loop calls `indic_spinner_tick()` after each chunk of work, or at a
-fixed interval such as every 100 ms:
+A typical loop calls `indic_spinner_tick()` after each chunk of work:
 
 ```c
+indic_spinner_set_style(INDIC_SPINNER_BRAILLE);
 for (i = 0; i < 40; i++) {
-    /* Do one chunk of work, then sleep briefly if needed. */
+    /* Do one chunk of work; auto-throttling keeps redraws at <= 20 FPS. */
     indic_spinner_tick("Waiting for build");
 }
 indic_spinner_done("Build finished");
 ```
 
+Preset styles:
+
+- `INDIC_SPINNER_LINE`: `| / - \` (default)
+- `INDIC_SPINNER_BRAILLE`: `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` (falls back to line when `INDIC_FLAG_ASCII` is set)
+- `INDIC_SPINNER_DOTS`: `.  `, `.. `, `...`, `   `
+- `INDIC_SPINNER_PULSE`: `█ ▓ ▒ ░ ▒ ▓` (`# = -   - =` when `INDIC_FLAG_ASCII` is set)
+- `INDIC_SPINNER_BOUNCING`: `[=   ]`, `[ =  ]`, `[  = ]`, `[   =]`, `[  = ]`, `[ =  ]`
+
+You can also supply a custom frame array (copied internally) or adjust the
+throttle rate:
+
+```c
+const char *frames[] = { "(o )", "( o)", "(o )", "( O)" };
+indic_spinner_set_frames(frames, 4);
+indic_spinner_set_fps(15); /* or 0 to disable throttling */
+```
+
 If you want to draw frames yourself, `indic_spinner_frame(tick)` returns the
-frame character for a tick value:
+single-character line frame and `indic_spinner_frame_str(style, tick)` returns
+the frame string for any preset style:
 
 ```c
 putchar(indic_spinner_frame(i));
+printf("%s ", indic_spinner_frame_str(INDIC_SPINNER_BRAILLE, i));
 ```
 
 ### 8.2 Cursor
@@ -677,14 +723,20 @@ if (indic_context_set_flags(ctx, INDIC_FLAG_FORCE_TTY) != 0) {
 | `indic_progress_update` | `indic_context_progress_update` |
 | `indic_progress_update_ex` | `indic_context_progress_update_ex` |
 | `indic_progress_reset` | `indic_context_progress_reset` |
+| `indic_spinner_set_style` | `indic_context_spinner_set_style` |
+| `indic_spinner_set_frames` | `indic_context_spinner_set_frames` |
+| `indic_spinner_set_fps` | `indic_context_spinner_set_fps` |
 | `indic_spinner_tick` | `indic_context_spinner_tick` |
 | `indic_spinner_done` | `indic_context_spinner_done` |
+| `indic_spinner_fail` | `indic_context_spinner_fail` |
+| `indic_spinner_warn` | `indic_context_spinner_warn` |
 
 These functions do not need a context:
 
 - `indic_progress_str_size`
 - `indic_progress_str`
 - `indic_spinner_frame`
+- `indic_spinner_frame_str`
 
 `indic_progress_str` follows the default context's flags.
 
@@ -802,6 +854,13 @@ void indic_context_progress(indic_context *context, double frac, int width);
 void indic_progress_update(const char *label, double fraction);
 void indic_progress_update_ex(const char *label, double fraction,
                               const indic_progress_options *options);
+void indic_progress_bytes(const char *label,
+                          unsigned long long done_bytes,
+                          unsigned long long total_bytes);
+void indic_progress_bytes_ex(const char *label,
+                             unsigned long long done_bytes,
+                             unsigned long long total_bytes,
+                             const indic_progress_options *options);
 void indic_progress_reset(void);
 
 void indic_context_progress_update(indic_context *context, const char *label,
@@ -809,19 +868,49 @@ void indic_context_progress_update(indic_context *context, const char *label,
 void indic_context_progress_update_ex(indic_context *context,
                                       const char *label, double fraction,
                                       const indic_progress_options *options);
+void indic_context_progress_bytes(indic_context *context, const char *label,
+                                  unsigned long long done_bytes,
+                                  unsigned long long total_bytes);
+void indic_context_progress_bytes_ex(indic_context *context,
+                                     const char *label,
+                                     unsigned long long done_bytes,
+                                     unsigned long long total_bytes,
+                                     const indic_progress_options *options);
 void indic_context_progress_reset(indic_context *context);
 ```
 
 ### 10.5 Spinner and cursor
 
 ```c
-char indic_spinner_frame(int tick);
+typedef enum indic_spinner_style {
+    INDIC_SPINNER_LINE = 0,
+    INDIC_SPINNER_BRAILLE,
+    INDIC_SPINNER_DOTS,
+    INDIC_SPINNER_PULSE,
+    INDIC_SPINNER_BOUNCING,
+    INDIC_SPINNER_CUSTOM
+} indic_spinner_style;
 
+char indic_spinner_frame(int tick);
+const char *indic_spinner_frame_str(indic_spinner_style style, int tick);
+
+int indic_spinner_set_style(indic_spinner_style style);
+int indic_spinner_set_frames(const char *const *frames, size_t count);
+void indic_spinner_set_fps(int fps);
 void indic_spinner_tick(const char *msg);
 void indic_spinner_done(const char *msg);
+void indic_spinner_fail(const char *msg);
+void indic_spinner_warn(const char *msg);
 
+int indic_context_spinner_set_style(indic_context *context,
+                                    indic_spinner_style style);
+int indic_context_spinner_set_frames(indic_context *context,
+                                     const char *const *frames, size_t count);
+void indic_context_spinner_set_fps(indic_context *context, int fps);
 void indic_context_spinner_tick(indic_context *context, const char *msg);
 void indic_context_spinner_done(indic_context *context, const char *msg);
+void indic_context_spinner_fail(indic_context *context, const char *msg);
+void indic_context_spinner_warn(indic_context *context, const char *msg);
 
 void indic_cursor_hide(void);
 void indic_cursor_show(void);
@@ -847,11 +936,29 @@ void indic_multi_progress_update(indic_multi *multi, indic_multi_slot slot,
 void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot,
                                     const char *label, double fraction,
                                     const indic_progress_options *options);
+void indic_multi_progress_bytes(indic_multi *multi, indic_multi_slot slot,
+                                const char *label,
+                                unsigned long long done_bytes,
+                                unsigned long long total_bytes);
+void indic_multi_progress_bytes_ex(indic_multi *multi,
+                                   indic_multi_slot slot,
+                                   const char *label,
+                                   unsigned long long done_bytes,
+                                   unsigned long long total_bytes,
+                                   const indic_progress_options *options);
 void indic_multi_progress_reset(indic_multi *multi, indic_multi_slot slot);
 
+int indic_multi_spinner_set_style(indic_multi *multi, indic_multi_slot slot,
+                                  indic_spinner_style style);
+int indic_multi_spinner_set_frames(indic_multi *multi, indic_multi_slot slot,
+                                   const char *const *frames, size_t count);
 void indic_multi_spinner_tick(indic_multi *multi, indic_multi_slot slot,
                               const char *msg);
 void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot,
+                              const char *msg);
+void indic_multi_spinner_fail(indic_multi *multi, indic_multi_slot slot,
+                              const char *msg);
+void indic_multi_spinner_warn(indic_multi *multi, indic_multi_slot slot,
                               const char *msg);
 
 void indic_multi_println(indic_multi *multi, const char *msg);
