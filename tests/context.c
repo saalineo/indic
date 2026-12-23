@@ -37,6 +37,7 @@ int main(void) {
     assert(indic_context_set_output(first, stdout) == -1);
 
     /* Spinner frames are owned by each context, not the process. */
+    indic_context_spinner_set_fps(first, 0);
     indic_context_spinner_tick(first, "first");
     indic_context_spinner_tick(first, "first");
     indic_context_spinner_tick(second, "second");

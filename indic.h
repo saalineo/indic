@@ -216,12 +216,35 @@ void indic_context_progress_update_ex(indic_context *context, const char *label,
 void indic_context_progress_reset(indic_context *context);
 
 // Spinner
-char indic_spinner_frame(int tick);
+typedef enum indic_spinner_style {
+    INDIC_SPINNER_LINE = 0,
+    INDIC_SPINNER_BRAILLE,
+    INDIC_SPINNER_DOTS,
+    INDIC_SPINNER_PULSE,
+    INDIC_SPINNER_BOUNCING,
+    INDIC_SPINNER_CUSTOM
+} indic_spinner_style;
 
+char indic_spinner_frame(int tick);
+const char *indic_spinner_frame_str(indic_spinner_style style, int tick);
+
+int indic_context_spinner_set_style(indic_context *context,
+                                    indic_spinner_style style);
+int indic_context_spinner_set_frames(indic_context *context,
+                                     const char *const *frames, size_t count);
+void indic_context_spinner_set_fps(indic_context *context, int fps);
 void indic_context_spinner_tick(indic_context *context, const char *msg);
 void indic_context_spinner_done(indic_context *context, const char *msg);
+void indic_context_spinner_fail(indic_context *context, const char *msg);
+void indic_context_spinner_warn(indic_context *context, const char *msg);
+
+int indic_spinner_set_style(indic_spinner_style style);
+int indic_spinner_set_frames(const char *const *frames, size_t count);
+void indic_spinner_set_fps(int fps);
 void indic_spinner_tick(const char *msg);
 void indic_spinner_done(const char *msg);
+void indic_spinner_fail(const char *msg);
+void indic_spinner_warn(const char *msg);
 
 // Multi-line progress & spinner manager
 typedef struct indic_multi indic_multi;
@@ -239,9 +262,17 @@ void indic_multi_progress_update_ex(indic_multi *multi, indic_multi_slot slot,
                                     const char *label, double fraction,
                                     const indic_progress_options *options);
 void indic_multi_progress_reset(indic_multi *multi, indic_multi_slot slot);
+int indic_multi_spinner_set_style(indic_multi *multi, indic_multi_slot slot,
+                                  indic_spinner_style style);
+int indic_multi_spinner_set_frames(indic_multi *multi, indic_multi_slot slot,
+                                   const char *const *frames, size_t count);
 void indic_multi_spinner_tick(indic_multi *multi, indic_multi_slot slot,
                               const char *msg);
 void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot,
+                              const char *msg);
+void indic_multi_spinner_fail(indic_multi *multi, indic_multi_slot slot,
+                              const char *msg);
+void indic_multi_spinner_warn(indic_multi *multi, indic_multi_slot slot,
                               const char *msg);
 void indic_multi_println(indic_multi *multi, const char *msg);
 void indic_multi_finish(indic_multi *multi);
@@ -266,10 +297,22 @@ void indic_multi_finish(indic_multi *multi);
 extern "C" {
 #endif
 
+#define INDIC__SPINNER_DEFAULT_INTERVAL (1.0 / 20.0)
+
 struct indic__bar_state {
     int active;
     int tick;
     double started_at;
+};
+
+struct indic__spinner_state {
+    int tick;
+    int active;
+    double last_at;
+    double interval; /* 0.0 = default (20 FPS), < 0.0 = unthrottled */
+    indic_spinner_style style;
+    char **custom_frames;
+    size_t custom_count;
 };
 
 struct indic_context {
@@ -279,7 +322,7 @@ struct indic_context {
     int initialized;
     unsigned flags;
     volatile sig_atomic_t cursor_hidden;
-    int spinner_tick;
+    struct indic__spinner_state spinner;
     struct indic__bar_state progress;
     char color_ring[8][24];
     unsigned color_ring_idx;
@@ -289,7 +332,9 @@ struct indic_context {
 
 static volatile int indic__output_lock = 0;
 static struct indic_context indic__default_context = {
-    NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0, 0, { 0, 0, 0.0 }, {{0}}, 0, 0
+    NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0,
+    { 0, 0, 0.0, 0.0, INDIC_SPINNER_LINE, NULL, 0 },
+    { 0, 0, 0.0 }, {{0}}, 0, 0
 };
 static int indic__default_cleanup_registered = 0;
 #ifdef _WIN32
@@ -375,8 +420,11 @@ static void indic__cleanup_context(indic_context *context) {
     indic__unlock(&context->lock);
 }
 
+static void indic__spinner_free_custom(struct indic__spinner_state *sp);
+
 static void indic__default_cleanup(void) {
     indic__cleanup_context(&indic__default_context);
+    indic__spinner_free_custom(&indic__default_context.spinner);
 }
 
 #ifdef _WIN32
@@ -433,6 +481,7 @@ indic_context *indic_context_create(FILE *output) {
 void indic_context_destroy(indic_context *context) {
     if (!context || context == &indic__default_context) return;
     indic__cleanup_context(context);
+    indic__spinner_free_custom(&context->spinner);
     free(context);
 }
 
@@ -1339,38 +1388,281 @@ void indic_progress_update_ex(const char *label, double fraction,
                                      options);
 }
 
+static char *indic__strdup(const char *s) {
+    size_t len = strlen(s);
+    char *copy = (char *)malloc(len + 1);
+    if (copy) memcpy(copy, s, len + 1);
+    return copy;
+}
+
+static void indic__spinner_free_custom(struct indic__spinner_state *sp) {
+    size_t i;
+    if (!sp || !sp->custom_frames) return;
+    for (i = 0; i < sp->custom_count; i++)
+        free(sp->custom_frames[i]);
+    free(sp->custom_frames);
+    sp->custom_frames = NULL;
+    sp->custom_count = 0;
+}
+
+static void indic__spinner_reset(struct indic__spinner_state *sp) {
+    if (!sp) return;
+    sp->tick = 0;
+    sp->active = 0;
+    sp->last_at = 0.0;
+}
+
+static int indic__spinner_preset(indic_spinner_style style, unsigned flags,
+                                 const char *const **out_frames,
+                                 size_t *out_count) {
+    static const char *const line_frames[4] = { "|", "/", "-", "\\" };
+    static const char *const braille_frames[10] = {
+        "\xE2\xA0\x8B", "\xE2\xA0\x99", "\xE2\xA0\xB9", "\xE2\xA0\xB8",
+        "\xE2\xA0\xBC", "\xE2\xA0\xB4", "\xE2\xA0\xA6", "\xE2\xA0\xA7",
+        "\xE2\xA0\x87", "\xE2\xA0\x8F"
+    };
+    static const char *const dots_frames[4] = { ".  ", ".. ", "...", "   " };
+    static const char *const pulse_frames[6] = {
+        "\xE2\x96\x88", "\xE2\x96\x93", "\xE2\x96\x92",
+        "\xE2\x96\x91", "\xE2\x96\x92", "\xE2\x96\x93"
+    };
+    static const char *const pulse_ascii_frames[6] = {
+        "#", "=", "-", " ", "-", "="
+    };
+    static const char *const bouncing_frames[6] = {
+        "[=   ]", "[ =  ]", "[  = ]", "[   =]", "[  = ]", "[ =  ]"
+    };
+    int ascii = (flags & INDIC_FLAG_ASCII) != 0;
+
+    switch (style) {
+    case INDIC_SPINNER_BRAILLE:
+        if (ascii) {
+            *out_frames = line_frames;
+            *out_count = 4;
+        } else {
+            *out_frames = braille_frames;
+            *out_count = 10;
+        }
+        return 0;
+    case INDIC_SPINNER_DOTS:
+        *out_frames = dots_frames;
+        *out_count = 4;
+        return 0;
+    case INDIC_SPINNER_PULSE:
+        if (ascii) {
+            *out_frames = pulse_ascii_frames;
+            *out_count = 6;
+        } else {
+            *out_frames = pulse_frames;
+            *out_count = 6;
+        }
+        return 0;
+    case INDIC_SPINNER_BOUNCING:
+        *out_frames = bouncing_frames;
+        *out_count = 6;
+        return 0;
+    case INDIC_SPINNER_LINE:
+    default:
+        *out_frames = line_frames;
+        *out_count = 4;
+        return 0;
+    }
+}
+
+static const char *indic__spinner_frame_at(const char *const *frames,
+                                          size_t count, int tick) {
+    int n = (int)count;
+    int idx = ((tick % n) + n) % n;
+    return frames[idx];
+}
+
+static const char *indic__spinner_next_frame(struct indic__spinner_state *sp,
+                                            unsigned flags) {
+    const char *const *frames = NULL;
+    size_t count = 0;
+    const char *frame;
+
+    if (sp->style == INDIC_SPINNER_CUSTOM && sp->custom_frames &&
+        sp->custom_count > 0) {
+        frame = indic__spinner_frame_at(
+            (const char *const *)sp->custom_frames, sp->custom_count, sp->tick);
+    } else {
+        indic__spinner_preset(sp->style, flags, &frames, &count);
+        frame = indic__spinner_frame_at(frames, count, sp->tick);
+    }
+    sp->tick++;
+    return frame;
+}
+
+static int indic__spinner_set_style(struct indic__spinner_state *sp,
+                                    indic_spinner_style style) {
+    if (!sp) return -1;
+    if (style == INDIC_SPINNER_CUSTOM) {
+        if (!sp->custom_frames || sp->custom_count == 0) return -1;
+    } else if (style < INDIC_SPINNER_LINE || style > INDIC_SPINNER_CUSTOM) {
+        return -1;
+    }
+    sp->style = style;
+    sp->tick = 0;
+    return 0;
+}
+
+static int indic__spinner_set_frames(struct indic__spinner_state *sp,
+                                     const char *const *frames, size_t count) {
+    char **copies;
+    size_t i;
+
+    if (!sp || !frames || count == 0) return -1;
+    for (i = 0; i < count; i++) {
+        if (!frames[i]) return -1;
+    }
+    copies = (char **)calloc(count, sizeof *copies);
+    if (!copies) return -1;
+    for (i = 0; i < count; i++) {
+        copies[i] = indic__strdup(frames[i]);
+        if (!copies[i]) {
+            while (i > 0) free(copies[--i]);
+            free(copies);
+            return -1;
+        }
+    }
+    indic__spinner_free_custom(sp);
+    sp->custom_frames = copies;
+    sp->custom_count = count;
+    sp->style = INDIC_SPINNER_CUSTOM;
+    sp->tick = 0;
+    return 0;
+}
+
+static void indic__spinner_set_fps(struct indic__spinner_state *sp, int fps) {
+    if (!sp) return;
+    if (fps <= 0)
+        sp->interval = -1.0;
+    else
+        sp->interval = 1.0 / (double)fps;
+}
+
+static int indic__spinner_should_draw(struct indic__spinner_state *sp,
+                                      double default_interval) {
+    double interval = sp->interval != 0.0 ? sp->interval : default_interval;
+    double now;
+
+    if (interval <= 0.0) {
+        sp->active = 1;
+        return 1;
+    }
+    now = indic__now();
+    if (sp->active && (now - sp->last_at) < interval)
+        return 0;
+    sp->last_at = now;
+    sp->active = 1;
+    return 1;
+}
+
 char indic_spinner_frame(int tick) {
     static const char frames[4] = { '|', '/', '-', '\\' };
     return frames[((tick % 4) + 4) % 4];
 }
 
-void indic_context_spinner_tick(indic_context *context, const char *msg) {
+const char *indic_spinner_frame_str(indic_spinner_style style, int tick) {
+    const char *const *frames = NULL;
+    size_t count = 0;
+    if (style == INDIC_SPINNER_CUSTOM) style = INDIC_SPINNER_LINE;
+    indic__spinner_preset(style, INDIC_FLAG_NONE, &frames, &count);
+    return indic__spinner_frame_at(frames, count, tick);
+}
+
+int indic_context_spinner_set_style(indic_context *context,
+                                    indic_spinner_style style) {
+    int result;
+    if (!context) return -1;
+    indic__lock(&context->lock);
+    result = indic__spinner_set_style(&context->spinner, style);
+    indic__unlock(&context->lock);
+    return result;
+}
+
+int indic_context_spinner_set_frames(indic_context *context,
+                                     const char *const *frames, size_t count) {
+    int result;
+    if (!context) return -1;
+    indic__lock(&context->lock);
+    result = indic__spinner_set_frames(&context->spinner, frames, count);
+    indic__unlock(&context->lock);
+    return result;
+}
+
+void indic_context_spinner_set_fps(indic_context *context, int fps) {
     if (!context) return;
     indic__lock(&context->lock);
-    if (context->ansi_on) {
+    indic__spinner_set_fps(&context->spinner, fps);
+    indic__unlock(&context->lock);
+}
+
+void indic_context_spinner_tick(indic_context *context, const char *msg) {
+    const char *frame;
+    if (!context) return;
+    indic__lock(&context->lock);
+    if (context->ansi_on &&
+        indic__spinner_should_draw(&context->spinner,
+                                   INDIC__SPINNER_DEFAULT_INTERVAL)) {
+        frame = indic__spinner_next_frame(&context->spinner, context->flags);
         indic__lock(&indic__output_lock);
-        fprintf(indic__output_stream(context), "\r\033[K%c %s",
-                indic_spinner_frame(context->spinner_tick++), msg ? msg : "");
+        fprintf(indic__output_stream(context), "\r\033[K%s %s",
+                frame, msg ? msg : "");
         fflush(indic__output_stream(context));
         indic__unlock(&indic__output_lock);
     }
     indic__unlock(&context->lock);
 }
 
-void indic_context_spinner_done(indic_context *context, const char *msg) {
+static void indic__context_spinner_finish(indic_context *context,
+                                          const char *symbol, const char *color,
+                                          const char *plain_prefix,
+                                          const char *msg) {
     const char *text = msg ? msg : "";
     if (!context) return;
     indic__lock(&context->lock);
+    indic__spinner_reset(&context->spinner);
     indic__lock(&indic__output_lock);
     if (context->ansi_on)
-        fprintf(indic__output_stream(context), "\r\033[K%s\xE2\x9C\x94%s %s\n",
-                context->color_on ? INDIC_GREEN : "",
+        fprintf(indic__output_stream(context), "\r\033[K%s%s%s %s\n",
+                context->color_on ? color : "",
+                symbol,
                 context->color_on ? INDIC_RESET : "", text);
     else
-        fprintf(indic__output_stream(context), "done: %s\n", text);
+        fprintf(indic__output_stream(context), "%s: %s\n", plain_prefix, text);
     fflush(indic__output_stream(context));
     indic__unlock(&indic__output_lock);
     indic__unlock(&context->lock);
+}
+
+void indic_context_spinner_done(indic_context *context, const char *msg) {
+    indic__context_spinner_finish(context, "\xE2\x9C\x94", INDIC_GREEN,
+                                  "done", msg);
+}
+
+void indic_context_spinner_fail(indic_context *context, const char *msg) {
+    indic__context_spinner_finish(context, "\xE2\x9C\x98", INDIC_RED,
+                                  "fail", msg);
+}
+
+void indic_context_spinner_warn(indic_context *context, const char *msg) {
+    indic__context_spinner_finish(context, "!", INDIC_YELLOW,
+                                  "warn", msg);
+}
+
+int indic_spinner_set_style(indic_spinner_style style) {
+    return indic_context_spinner_set_style(&indic__default_context, style);
+}
+
+int indic_spinner_set_frames(const char *const *frames, size_t count) {
+    return indic_context_spinner_set_frames(&indic__default_context, frames,
+                                            count);
+}
+
+void indic_spinner_set_fps(int fps) {
+    indic_context_spinner_set_fps(&indic__default_context, fps);
 }
 
 void indic_spinner_tick(const char *msg) {
@@ -1381,10 +1673,18 @@ void indic_spinner_done(const char *msg) {
     indic_context_spinner_done(&indic__default_context, msg);
 }
 
+void indic_spinner_fail(const char *msg) {
+    indic_context_spinner_fail(&indic__default_context, msg);
+}
+
+void indic_spinner_warn(const char *msg) {
+    indic_context_spinner_warn(&indic__default_context, msg);
+}
+
 struct indic__multi_slot {
     int active;
     struct indic__bar_state bar;
-    int spinner_tick;
+    struct indic__spinner_state spinner;
     char *line;
     size_t line_cap;
 };
@@ -1548,8 +1848,10 @@ void indic_multi_destroy(indic_multi *multi) {
     size_t i;
     if (!multi) return;
     indic_multi_finish(multi);
-    for (i = 0; i < multi->count; i++)
+    for (i = 0; i < multi->count; i++) {
         free(multi->slots[i].line);
+        indic__spinner_free_custom(&multi->slots[i].spinner);
+    }
     free(multi->slots);
     free(multi);
 }
@@ -1599,7 +1901,7 @@ indic_multi_slot indic_multi_add(indic_multi *multi, const char *initial_line) {
     }
     slot->active = 1;
     indic__bar_reset(&slot->bar);
-    slot->spinner_tick = 0;
+    indic__spinner_reset(&slot->spinner);
     multi->count++;
 
     if (ansi_on) indic__multi_render_locked(multi, NULL, term_rows);
@@ -1690,47 +1992,94 @@ void indic_multi_progress_reset(indic_multi *multi, indic_multi_slot slot_id) {
     indic__unlock(&multi->lock);
 }
 
+int indic_multi_spinner_set_style(indic_multi *multi, indic_multi_slot slot_id,
+                                  indic_spinner_style style) {
+    int result = -1;
+    if (!multi || slot_id < 0) return -1;
+    indic__lock(&multi->lock);
+    if ((size_t)slot_id < multi->count && multi->slots[slot_id].active)
+        result = indic__spinner_set_style(&multi->slots[slot_id].spinner, style);
+    indic__unlock(&multi->lock);
+    return result;
+}
+
+int indic_multi_spinner_set_frames(indic_multi *multi, indic_multi_slot slot_id,
+                                   const char *const *frames, size_t count) {
+    int result = -1;
+    if (!multi || slot_id < 0) return -1;
+    indic__lock(&multi->lock);
+    if ((size_t)slot_id < multi->count && multi->slots[slot_id].active)
+        result = indic__spinner_set_frames(&multi->slots[slot_id].spinner,
+                                            frames, count);
+    indic__unlock(&multi->lock);
+    return result;
+}
+
 void indic_multi_spinner_tick(indic_multi *multi, indic_multi_slot slot_id,
                               const char *msg) {
     int ansi_on = 0, term_width = 80, term_rows = 24;
+    unsigned flags = 0;
+    double interval;
     int max_cols;
     char line_stack[INDIC__STACK_LINE];
     char *line = line_stack;
-    size_t msg_len, buf_size, written;
+    const char *frame;
+    size_t msg_len, frame_len, frame_cols, buf_size, written;
     struct indic__multi_slot *slot;
 
     if (!multi || slot_id < 0) return;
-    indic__multi_context_info(multi->context, &ansi_on, NULL, NULL,
-                              &term_width, &term_rows);
+    indic__lock(&multi->context->lock);
+    ansi_on = multi->context->ansi_on;
+    flags = multi->context->flags;
+    interval = multi->context->spinner.interval;
+    term_width = indic__context_term_width_locked(multi->context);
+    term_rows = indic__context_term_rows_locked(multi->context);
+    indic__unlock(&multi->context->lock);
     if (!ansi_on) return;
 
     max_cols = term_width > 1 ? term_width - 1 : 1;
     msg_len = msg ? strlen(msg) : 0;
-    buf_size = 2 + msg_len + 1;
-    if (buf_size > sizeof line_stack) {
-        line = (char *)malloc(buf_size);
-        if (!line) return;
-    }
 
     indic__lock(&multi->lock);
     if ((size_t)slot_id >= multi->count || !multi->slots[slot_id].active) {
         indic__unlock(&multi->lock);
-        if (line != line_stack) free(line);
         return;
     }
     slot = &multi->slots[slot_id];
-    line[0] = indic_spinner_frame(slot->spinner_tick++);
-    line[1] = ' ';
+    if (!indic__spinner_should_draw(&slot->spinner,
+                                    interval != 0.0
+                                        ? interval
+                                        : INDIC__SPINNER_DEFAULT_INTERVAL)) {
+        indic__unlock(&multi->lock);
+        return;
+    }
+    frame = indic__spinner_next_frame(&slot->spinner, flags);
+    frame_len = strlen(frame);
+    frame_cols = indic__label_cols(frame);
+    buf_size = frame_len + 1 + msg_len + 1;
+    if (buf_size > sizeof line_stack) {
+        line = (char *)malloc(buf_size);
+        if (!line) {
+            indic__unlock(&multi->lock);
+            return;
+        }
+    }
+    memcpy(line, frame, frame_len);
+    line[frame_len] = ' ';
     written = indic__multi_format_sanitized(
-        line + 2, buf_size - 2, msg, 1, max_cols > 2 ? max_cols - 2 : 0);
-    if (indic__multi_set_slot_line(slot, line, 2 + written) == 0)
+        line + frame_len + 1, buf_size - frame_len - 1, msg, 1,
+        max_cols > (int)(frame_cols + 1) ? max_cols - (int)(frame_cols + 1) : 0);
+    if (indic__multi_set_slot_line(slot, line, frame_len + 1 + written) == 0)
         indic__multi_render_locked(multi, NULL, term_rows);
     indic__unlock(&multi->lock);
     if (line != line_stack) free(line);
 }
 
-void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot_id,
-                              const char *msg) {
+static void indic__multi_spinner_finish(indic_multi *multi,
+                                        indic_multi_slot slot_id,
+                                        const char *symbol, const char *color,
+                                        const char *plain_prefix,
+                                        const char *msg) {
     int ansi_on = 0, color_on = 0, term_width = 80, term_rows = 24;
     int max_cols;
     char line_stack[INDIC__STACK_LINE];
@@ -1744,8 +2093,10 @@ void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot_id,
 
     max_cols = term_width > 1 ? term_width - 1 : 1;
     msg_len = msg ? strlen(msg) : 0;
-    prefix_len = ansi_on ? (3 + 1 + (color_on ? strlen(INDIC_GREEN) + strlen(INDIC_RESET) : 0))
-                         : 6; /* "done: " */
+    prefix_len = ansi_on
+                     ? (strlen(symbol) + 1 +
+                        (color_on ? strlen(color) + strlen(INDIC_RESET) : 0))
+                     : (strlen(plain_prefix) + 2);
     buf_size = prefix_len + msg_len + 1;
     if (buf_size > sizeof line_stack) {
         line = (char *)malloc(buf_size);
@@ -1753,16 +2104,16 @@ void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot_id,
     }
 
     if (ansi_on) {
-        const char *c_start = color_on ? INDIC_GREEN : "";
+        const char *c_start = color_on ? color : "";
         const char *c_end = color_on ? INDIC_RESET : "";
-        int head = snprintf(line, buf_size, "%s\xE2\x9C\x94%s ", c_start, c_end);
+        int head = snprintf(line, buf_size, "%s%s%s ", c_start, symbol, c_end);
         if (head > 0 && (size_t)head < buf_size) {
             indic__multi_format_sanitized(
                 line + head, buf_size - (size_t)head, msg, 1,
                 max_cols > 2 ? max_cols - 2 : 0);
         }
     } else {
-        int head = snprintf(line, buf_size, "done: ");
+        int head = snprintf(line, buf_size, "%s: ", plain_prefix);
         if (head > 0 && (size_t)head < buf_size) {
             indic__multi_format_sanitized(
                 line + head, buf_size - (size_t)head, msg, 0, -1);
@@ -1778,6 +2129,7 @@ void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot_id,
     slot = &multi->slots[slot_id];
     slot->active = 0;
     indic__bar_reset(&slot->bar);
+    indic__spinner_reset(&slot->spinner);
 
     if (ansi_on) {
         indic__multi_render_locked(multi, line, term_rows);
@@ -1790,6 +2142,24 @@ void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot_id,
     }
     indic__unlock(&multi->lock);
     if (line != line_stack) free(line);
+}
+
+void indic_multi_spinner_done(indic_multi *multi, indic_multi_slot slot_id,
+                              const char *msg) {
+    indic__multi_spinner_finish(multi, slot_id, "\xE2\x9C\x94", INDIC_GREEN,
+                                "done", msg);
+}
+
+void indic_multi_spinner_fail(indic_multi *multi, indic_multi_slot slot_id,
+                              const char *msg) {
+    indic__multi_spinner_finish(multi, slot_id, "\xE2\x9C\x98", INDIC_RED,
+                                "fail", msg);
+}
+
+void indic_multi_spinner_warn(indic_multi *multi, indic_multi_slot slot_id,
+                              const char *msg) {
+    indic__multi_spinner_finish(multi, slot_id, "!", INDIC_YELLOW,
+                                "warn", msg);
 }
 
 void indic_multi_println(indic_multi *multi, const char *msg) {
