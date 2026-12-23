@@ -339,6 +339,251 @@ int indic_prompt_secret(const char *prompt, char *buf, size_t buf_size);
 }
 #endif
 
+#if defined(__cplusplus) && !defined(INDIC_NO_CPP_WRAPPERS)
+namespace indic {
+
+class Context {
+public:
+    explicit Context(FILE *output = stdout,
+                     unsigned flags = INDIC_FLAG_DEFAULT,
+                     bool auto_init = true)
+        : ctx_(indic_context_create(output)) {
+        if (ctx_) {
+            if (flags != INDIC_FLAG_DEFAULT)
+                indic_context_set_flags(ctx_, flags);
+            if (auto_init)
+                indic_context_init(ctx_);
+        }
+    }
+
+    ~Context() {
+        if (ctx_) {
+            indic_context_destroy(ctx_);
+            ctx_ = NULL;
+        }
+    }
+
+    indic_context *get() const { return ctx_; }
+    operator indic_context *() const { return ctx_; }
+    bool valid() const { return ctx_ != NULL; }
+
+    int init() { return ctx_ ? indic_context_init(ctx_) : 0; }
+    int set_flags(unsigned flags) {
+        return ctx_ ? indic_context_set_flags(ctx_, flags) : -1;
+    }
+    int set_output(FILE *output) {
+        return ctx_ ? indic_context_set_output(ctx_, output) : -1;
+    }
+    int term_width() const {
+        return ctx_ ? indic_context_term_width(ctx_) : indic_term_width();
+    }
+
+private:
+    indic_context *ctx_;
+    Context(const Context &);
+    Context &operator=(const Context &);
+};
+
+class CursorGuard {
+public:
+    explicit CursorGuard(indic_context *ctx = NULL)
+        : ctx_(ctx), dismissed_(false) {
+        if (ctx_)
+            indic_context_cursor_hide(ctx_);
+        else
+            indic_cursor_hide();
+    }
+
+    explicit CursorGuard(const Context &ctx)
+        : ctx_(ctx.get()), dismissed_(false) {
+        if (ctx_)
+            indic_context_cursor_hide(ctx_);
+        else
+            indic_cursor_hide();
+    }
+
+    ~CursorGuard() { show(); }
+
+    void show() {
+        if (!dismissed_) {
+            if (ctx_)
+                indic_context_cursor_show(ctx_);
+            else
+                indic_cursor_show();
+            dismissed_ = true;
+        }
+    }
+
+    void release() { dismissed_ = true; }
+
+private:
+    indic_context *ctx_;
+    bool dismissed_;
+    CursorGuard(const CursorGuard &);
+    CursorGuard &operator=(const CursorGuard &);
+};
+
+class Spinner {
+public:
+    explicit Spinner(const char *done_msg = "done",
+                     indic_spinner_style style = INDIC_SPINNER_LINE)
+        : ctx_(NULL), done_msg_(done_msg), finished_(false) {
+        indic_spinner_set_style(style);
+    }
+
+    explicit Spinner(indic_context *ctx,
+                     const char *done_msg = "done",
+                     indic_spinner_style style = INDIC_SPINNER_LINE)
+        : ctx_(ctx), done_msg_(done_msg), finished_(false) {
+        if (ctx_)
+            indic_context_spinner_set_style(ctx_, style);
+        else
+            indic_spinner_set_style(style);
+    }
+
+    explicit Spinner(const Context &ctx,
+                     const char *done_msg = "done",
+                     indic_spinner_style style = INDIC_SPINNER_LINE)
+        : ctx_(ctx.get()), done_msg_(done_msg), finished_(false) {
+        if (ctx_)
+            indic_context_spinner_set_style(ctx_, style);
+        else
+            indic_spinner_set_style(style);
+    }
+
+    ~Spinner() {
+        if (!finished_) done(done_msg_);
+    }
+
+    void tick(const char *msg) {
+        if (ctx_)
+            indic_context_spinner_tick(ctx_, msg);
+        else
+            indic_spinner_tick(msg);
+    }
+
+    int set_style(indic_spinner_style style) {
+        return ctx_ ? indic_context_spinner_set_style(ctx_, style)
+                    : indic_spinner_set_style(style);
+    }
+
+    int set_frames(const char *const *frames, size_t count) {
+        return ctx_ ? indic_context_spinner_set_frames(ctx_, frames, count)
+                    : indic_spinner_set_frames(frames, count);
+    }
+
+    void set_fps(int fps) {
+        if (ctx_)
+            indic_context_spinner_set_fps(ctx_, fps);
+        else
+            indic_spinner_set_fps(fps);
+    }
+
+    void done(const char *msg = NULL) {
+        const char *text = msg ? msg : done_msg_;
+        finished_ = true;
+        if (ctx_)
+            indic_context_spinner_done(ctx_, text);
+        else
+            indic_spinner_done(text);
+    }
+
+    void fail(const char *msg = NULL) {
+        const char *text = msg ? msg : done_msg_;
+        finished_ = true;
+        if (ctx_)
+            indic_context_spinner_fail(ctx_, text);
+        else
+            indic_spinner_fail(text);
+    }
+
+    void warn(const char *msg = NULL) {
+        const char *text = msg ? msg : done_msg_;
+        finished_ = true;
+        if (ctx_)
+            indic_context_spinner_warn(ctx_, text);
+        else
+            indic_spinner_warn(text);
+    }
+
+private:
+    indic_context *ctx_;
+    const char *done_msg_;
+    bool finished_;
+    Spinner(const Spinner &);
+    Spinner &operator=(const Spinner &);
+};
+
+class ProgressBar {
+public:
+    explicit ProgressBar(const char *label = NULL, indic_context *ctx = NULL)
+        : ctx_(ctx), label_(label), has_options_(false), active_(false) {
+        indic_progress_options def = INDIC_PROGRESS_OPTIONS_INIT;
+        options_ = def;
+    }
+
+    ProgressBar(const char *label, const indic_progress_options &options,
+                indic_context *ctx = NULL)
+        : ctx_(ctx), label_(label), options_(options),
+          has_options_(true), active_(false) {}
+
+    explicit ProgressBar(const Context &ctx, const char *label = NULL)
+        : ctx_(ctx.get()), label_(label), has_options_(false), active_(false) {
+        indic_progress_options def = INDIC_PROGRESS_OPTIONS_INIT;
+        options_ = def;
+    }
+
+    ~ProgressBar() {
+        if (active_) reset();
+    }
+
+    void update(double fraction) { update(label_, fraction); }
+
+    void update(const char *label, double fraction) {
+        const indic_progress_options *opts = has_options_ ? &options_ : NULL;
+        active_ = fraction < 1.0;
+        if (ctx_)
+            indic_context_progress_update_ex(ctx_, label, fraction, opts);
+        else
+            indic_progress_update_ex(label, fraction, opts);
+    }
+
+    void bytes(unsigned long long done_bytes, unsigned long long total_bytes) {
+        bytes(label_, done_bytes, total_bytes);
+    }
+
+    void bytes(const char *label, unsigned long long done_bytes,
+               unsigned long long total_bytes) {
+        const indic_progress_options *opts = has_options_ ? &options_ : NULL;
+        active_ = (total_bytes == 0ULL || done_bytes < total_bytes);
+        if (ctx_)
+            indic_context_progress_bytes_ex(ctx_, label, done_bytes,
+                                            total_bytes, opts);
+        else
+            indic_progress_bytes_ex(label, done_bytes, total_bytes, opts);
+    }
+
+    void reset() {
+        active_ = false;
+        if (ctx_)
+            indic_context_progress_reset(ctx_);
+        else
+            indic_progress_reset();
+    }
+
+private:
+    indic_context *ctx_;
+    const char *label_;
+    indic_progress_options options_;
+    bool has_options_;
+    bool active_;
+    ProgressBar(const ProgressBar &);
+    ProgressBar &operator=(const ProgressBar &);
+};
+
+} /* namespace indic */
+#endif /* __cplusplus && !INDIC_NO_CPP_WRAPPERS */
+
 #endif /* INDIC_H */
 
 /*

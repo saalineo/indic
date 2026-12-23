@@ -18,10 +18,12 @@ standalone examples live in [`examples/`](../examples/).
 7. [Rich progress updates](#7-rich-progress-updates)
 8. [Spinners and cursor control](#8-spinners-and-cursor-control)
 9. [Contexts, streams, and threads](#9-contexts-streams-and-threads)
-10. [API reference](#10-api-reference)
-11. [Platform notes](#11-platform-notes)
-12. [Troubleshooting](#12-troubleshooting)
-13. [Building and running the examples](#13-building-and-running-the-examples)
+10. [Status logging, layout, and prompts](#10-status-logging-layout-and-prompts)
+11. [C++ RAII wrappers](#11-c-raii-wrappers)
+12. [API reference](#12-api-reference)
+13. [Platform notes](#13-platform-notes)
+14. [Troubleshooting](#14-troubleshooting)
+15. [Building and running the examples](#15-building-and-running-the-examples)
 
 ## 1. Integration
 
@@ -246,13 +248,14 @@ yourself; indic applies the same fallbacks and clamps the bar to the terminal.
 
 ## 4. Configuration flags
 
-indic has three compile-time option macros:
+indic has four compile-time option macros:
 
 | Macro | Effect |
 | --- | --- |
-| `INDIC_ASCII` | Use `#` and `-` instead of Unicode block glyphs. |
+| `INDIC_ASCII` | Use `#` and `-` instead of Unicode block/box/spinner glyphs. |
 | `INDIC_FORCE_TTY` | Assume the output accepts ANSI controls, bypassing `isatty()` and `TERM=dumb`. |
 | `INDIC_FORCE_COLOR` | Emit SGR styles even without ANSI terminal controls. |
+| `INDIC_NO_CPP_WRAPPERS` | Disable the `namespace indic` C++ RAII wrappers when compiling as C++. |
 
 They select defaults for the translation unit that owns the implementation.
 The same options are available at runtime, which is required when the
@@ -722,6 +725,8 @@ if (indic_context_set_flags(ctx, INDIC_FLAG_FORCE_TTY) != 0) {
 | `indic_progress` | `indic_context_progress` |
 | `indic_progress_update` | `indic_context_progress_update` |
 | `indic_progress_update_ex` | `indic_context_progress_update_ex` |
+| `indic_progress_bytes` | `indic_context_progress_bytes` |
+| `indic_progress_bytes_ex` | `indic_context_progress_bytes_ex` |
 | `indic_progress_reset` | `indic_context_progress_reset` |
 | `indic_spinner_set_style` | `indic_context_spinner_set_style` |
 | `indic_spinner_set_frames` | `indic_context_spinner_set_frames` |
@@ -730,6 +735,15 @@ if (indic_context_set_flags(ctx, INDIC_FLAG_FORCE_TTY) != 0) {
 | `indic_spinner_done` | `indic_context_spinner_done` |
 | `indic_spinner_fail` | `indic_context_spinner_fail` |
 | `indic_spinner_warn` | `indic_context_spinner_warn` |
+| `indic_log_info` | `indic_context_log_info` |
+| `indic_log_warn` | `indic_context_log_warn` |
+| `indic_log_error` | `indic_context_log_error` |
+| `indic_log_ok` | `indic_context_log_ok` |
+| `indic_hr` | `indic_context_hr` |
+| `indic_kv` | `indic_context_kv` |
+| `indic_table` | `indic_context_table` |
+| `indic_confirm` | `indic_context_confirm` |
+| `indic_prompt_secret` | `indic_context_prompt_secret` |
 
 These functions do not need a context:
 
@@ -759,9 +773,108 @@ Additional rules:
 - Configure output and flags before starting worker threads that use the
   context.
 
-## 10. API reference
+## 10. Status logging, layout, and prompts
 
-### 10.1 Types and constants
+### 10.1 Status logging
+
+`indic_log_info()`, `indic_log_warn()`, `indic_log_error()`, and
+`indic_log_ok()` accept `printf`-style format strings and automatically
+preserve any active spinner or progress line:
+
+```c
+indic_progress_update("Uploading", 0.5);
+indic_log_info("Connected to %s", host);
+indic_log_warn("Retrying chunk %d", 3);
+```
+
+In ANSI mode, the active bar is cleared (`\r\033[K`), the log line is printed,
+and the active bar or spinner is re-rendered below it:
+
+```text
+ℹ Connected to eu-west-1
+! Retrying chunk 3
+Uploading [█████░░░░░]  50% | elapsed 00:00:02 | eta 00:00:02
+```
+
+In plain (non-ANSI) mode, log lines are prefixed with `[info]`, `[warn]`,
+`[error]`, or `[ok]`.
+
+### 10.2 Horizontal rules, key-value lists, and tables
+
+All layout primitives respect `indic_term_width()`, `INDIC_FLAG_ASCII`, and
+active spinner/progress lines:
+
+```c
+const char *keys[] = { "Host", "Port" };
+const char *vals[] = { "api.example.com", "8443" };
+const char *headers[] = { "Service", "Status" };
+const char *rows[] = { "auth", "ok", "billing", "warn" };
+
+indic_hr("Summary");
+indic_kv(keys, vals, 2);
+indic_table(headers, rows, 2, 2);
+```
+
+Rendered output:
+
+```text
+── Summary ────────────────────────────────────────────────────────────────────
+Host : api.example.com
+Port : 8443
+Service │ Status
+────────┼───────
+auth    │ ok
+billing │ warn
+```
+
+### 10.3 Interactive prompts
+
+- `indic_confirm(prompt, default_yes)` prints `[Y/n]` (when `default_yes != 0`)
+  or `[y/N]` (when `default_yes == 0`) and returns `1` for yes, `0` for no, or
+  `-1` on EOF.
+- `indic_prompt_secret(prompt, buf, buf_size)` disables terminal echo
+  (`termios` `ECHO` on POSIX, `SetConsoleMode` `ENABLE_ECHO_INPUT` on Windows)
+  while reading into `buf`, restores echo, and strips trailing `\r`/`\n`.
+
+```c
+char password[128];
+if (indic_confirm("Deploy to production?", 0) == 1) {
+    if (indic_prompt_secret("Token: ", password, sizeof password) == 0) {
+        /* use password */
+    }
+}
+```
+
+## 11. C++ RAII wrappers
+
+When compiled as C++ (unless `INDIC_NO_CPP_WRAPPERS` is defined), `indic.h`
+exposes four non-copyable RAII classes in `namespace indic`:
+
+```cpp
+{
+    indic::Context ctx(stdout);
+    indic::CursorGuard cursor(ctx);          // hides now, shows on scope exit
+    indic::Spinner spin(ctx, "Complete", INDIC_SPINNER_BRAILLE);
+    spin.tick("Working...");
+
+    indic::ProgressBar bar(ctx, "Upload");
+    bar.bytes(done, total);                  // resets bar on scope exit if < 100%
+} // <-- cursor restored, spin.done("Complete") called, ctx destroyed
+```
+
+- `indic::Context` — owns an `indic_context *` and calls
+  `indic_context_destroy()` on destruction.
+- `indic::CursorGuard` — hides the cursor on construction and calls
+  `indic_cursor_show()` / `indic_context_cursor_show()` on destruction (or
+  early via `show()`).
+- `indic::Spinner` — calls `done()` on scope exit unless `done()`, `fail()`, or
+  `warn()` was already called.
+- `indic::ProgressBar` — wraps `update()` and `bytes()`, calling `reset()` on
+  scope exit if the bar is still active.
+
+## 12. API reference
+
+### 12.1 Types and constants
 
 ```c
 typedef struct indic_context indic_context;
@@ -783,7 +896,7 @@ typedef struct indic_progress_options {
 /* INDIC_FLAG_DEFAULT expands to the compile-time macro defaults. */
 ```
 
-### 10.2 Initialization and configuration
+### 12.2 Initialization and configuration
 
 ```c
 int indic_init(void);
@@ -799,7 +912,7 @@ unsigned indic_context_get_flags(indic_context *context);
 int indic_context_init(indic_context *context);
 ```
 
-### 10.3 Styles and terminal information
+### 12.3 Styles and terminal information
 
 ```c
 /* Style macros: INDIC_RESET, INDIC_BOLD, INDIC_DIM, INDIC_ITALIC,
@@ -842,7 +955,7 @@ int indic_term_width(void);
 int indic_context_term_width(indic_context *context);
 ```
 
-### 10.4 Progress bars
+### 12.4 Progress bars
 
 ```c
 size_t indic_progress_str_size(int width);
@@ -879,7 +992,7 @@ void indic_context_progress_bytes_ex(indic_context *context,
 void indic_context_progress_reset(indic_context *context);
 ```
 
-### 10.5 Spinner and cursor
+### 12.5 Spinner and cursor
 
 ```c
 typedef enum indic_spinner_style {
@@ -918,7 +1031,7 @@ void indic_context_cursor_hide(indic_context *context);
 void indic_context_cursor_show(indic_context *context);
 ```
 
-### 10.6 Multi-line progress and spinners
+### 12.6 Multi-line progress and spinners
 
 ```c
 typedef struct indic_multi indic_multi;
@@ -965,7 +1078,7 @@ void indic_multi_println(indic_multi *multi, const char *msg);
 void indic_multi_finish(indic_multi *multi);
 ```
 
-### 10.7 Status logging, layout primitives, and prompts
+### 12.7 Status logging, layout primitives, and prompts
 
 ```c
 void indic_log_info(const char *fmt, ...);
@@ -997,7 +1110,21 @@ int indic_context_prompt_secret(indic_context *context, const char *prompt,
                                 char *buf, size_t buf_size);
 ```
 
-## 11. Platform notes
+### 12.8 C++ RAII wrappers
+
+When compiled as C++ (unless `INDIC_NO_CPP_WRAPPERS` is defined), `indic.h`
+provides lightweight non-copyable RAII wrappers in `namespace indic`:
+
+- `indic::Context` — creates/initializes an `indic_context` and calls
+  `indic_context_destroy()` on destruction.
+- `indic::CursorGuard` — hides the cursor on construction and calls
+  `indic_cursor_show()` / `indic_context_cursor_show()` on destruction.
+- `indic::Spinner` — automatically calls `done()` on scope exit unless
+  `done()`, `fail()`, or `warn()` was already called.
+- `indic::ProgressBar` — wraps `update()` and `bytes()`, resetting active
+  progress state on destruction if not yet completed.
+
+## 13. Platform notes
 
 ### POSIX (Linux and macOS)
 
@@ -1024,7 +1151,7 @@ int indic_context_prompt_secret(indic_context *context, const char *prompt,
 Unicode block glyphs (`█` and `░`) require a font and locale that support
 them. If output looks garbled, enable `INDIC_FLAG_ASCII`.
 
-## 12. Troubleshooting
+## 14. Troubleshooting
 
 | Symptom | Cause and fix |
 | --- | --- |
@@ -1040,7 +1167,7 @@ them. If output looks garbled, enable `INDIC_FLAG_ASCII`.
 | Unicode bar looks broken | The terminal or font lacks UTF-8 block glyphs. Set `INDIC_FLAG_ASCII`. |
 | Cursor remains hidden | Cleanup did not run. Call `indic_cursor_show()` or destroy the context; for explicit contexts, prefer `indic_context_destroy()`. |
 
-## 13. Building and running the examples
+## 15. Building and running the examples
 
 From the repository root:
 
