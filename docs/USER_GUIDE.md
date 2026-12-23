@@ -965,6 +965,38 @@ void indic_multi_println(indic_multi *multi, const char *msg);
 void indic_multi_finish(indic_multi *multi);
 ```
 
+### 10.7 Status logging, layout primitives, and prompts
+
+```c
+void indic_log_info(const char *fmt, ...);
+void indic_log_warn(const char *fmt, ...);
+void indic_log_error(const char *fmt, ...);
+void indic_log_ok(const char *fmt, ...);
+void indic_context_log_info(indic_context *context, const char *fmt, ...);
+void indic_context_log_warn(indic_context *context, const char *fmt, ...);
+void indic_context_log_error(indic_context *context, const char *fmt, ...);
+void indic_context_log_ok(indic_context *context, const char *fmt, ...);
+
+void indic_hr(const char *title);
+void indic_context_hr(indic_context *context, const char *title);
+void indic_kv(const char *const *keys, const char *const *values,
+              size_t count);
+void indic_context_kv(indic_context *context, const char *const *keys,
+                      const char *const *values, size_t count);
+void indic_table(const char *const *headers, const char *const *rows,
+                 size_t num_rows, size_t num_cols);
+void indic_context_table(indic_context *context, const char *const *headers,
+                         const char *const *rows, size_t num_rows,
+                         size_t num_cols);
+
+int indic_confirm(const char *prompt, int default_yes);
+int indic_context_confirm(indic_context *context, const char *prompt,
+                          int default_yes);
+int indic_prompt_secret(const char *prompt, char *buf, size_t buf_size);
+int indic_context_prompt_secret(indic_context *context, const char *prompt,
+                                char *buf, size_t buf_size);
+```
+
 ## 11. Platform notes
 
 ### POSIX (Linux and macOS)

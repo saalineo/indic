@@ -27,6 +27,12 @@ Windows consoles when possible.
 - **Spinners and cursor control** — preset styles (line, Braille dots, dots,
   pulse, bouncing) and custom frame arrays, auto-throttled redraws, `done`/
   `fail`/`warn` completion states, and cursor hiding with automatic cleanup.
+- **Status logging & layout primitives** — `indic_log_info`/`warn`/`error`/
+  `ok` (automatically clearing and re-rendering active spinner or progress
+  lines), horizontal rules (`indic_hr`), aligned key-value output (`indic_kv`),
+  and terminal-fitted tables (`indic_table`).
+- **Interactive prompts** — `indic_confirm` and `indic_prompt_secret` with
+  clean terminal echo disabling (`termios` / `SetConsoleMode`).
 - **Contexts and streams** — independent output streams and progress/spinner
   state per component, with serialized terminal writes for safe concurrent use.
 - **Multi-line progress manager** — `indic_multi` stacks concurrent progress

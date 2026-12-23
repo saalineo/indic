@@ -49,6 +49,7 @@
 #else
   #include <unistd.h>
   #include <sys/ioctl.h>
+  #include <termios.h>
   #include <time.h>
   #include <sched.h>
   #ifndef INDIC_ISATTY
@@ -302,6 +303,38 @@ void indic_multi_spinner_warn(indic_multi *multi, indic_multi_slot slot,
 void indic_multi_println(indic_multi *multi, const char *msg);
 void indic_multi_finish(indic_multi *multi);
 
+// Status logging (clears active spinner/progress line and re-renders below)
+void indic_context_log_info(indic_context *context, const char *fmt, ...);
+void indic_context_log_warn(indic_context *context, const char *fmt, ...);
+void indic_context_log_error(indic_context *context, const char *fmt, ...);
+void indic_context_log_ok(indic_context *context, const char *fmt, ...);
+
+void indic_log_info(const char *fmt, ...);
+void indic_log_warn(const char *fmt, ...);
+void indic_log_error(const char *fmt, ...);
+void indic_log_ok(const char *fmt, ...);
+
+// Layout primitives
+void indic_context_hr(indic_context *context, const char *title);
+void indic_hr(const char *title);
+void indic_context_kv(indic_context *context, const char *const *keys,
+                      const char *const *values, size_t count);
+void indic_kv(const char *const *keys, const char *const *values,
+              size_t count);
+void indic_context_table(indic_context *context, const char *const *headers,
+                         const char *const *rows, size_t num_rows,
+                         size_t num_cols);
+void indic_table(const char *const *headers, const char *const *rows,
+                 size_t num_rows, size_t num_cols);
+
+// Interactive prompts
+int indic_context_confirm(indic_context *context, const char *prompt,
+                          int default_yes);
+int indic_confirm(const char *prompt, int default_yes);
+int indic_context_prompt_secret(indic_context *context, const char *prompt,
+                                char *buf, size_t buf_size);
+int indic_prompt_secret(const char *prompt, char *buf, size_t buf_size);
+
 #ifdef __cplusplus
 }
 #endif
@@ -353,6 +386,9 @@ struct indic_context {
     volatile sig_atomic_t cursor_hidden;
     struct indic__spinner_state spinner;
     struct indic__bar_state progress;
+    char *active_line;
+    size_t active_line_len;
+    size_t active_line_cap;
     char color_ring[8][24];
     unsigned color_ring_idx;
     volatile int lock;
@@ -363,7 +399,9 @@ static volatile int indic__output_lock = 0;
 static struct indic_context indic__default_context = {
     NULL, 0, 0, 0, INDIC_FLAG_DEFAULT, 0,
     { 0, 0, 0.0, 0.0, INDIC_SPINNER_LINE, NULL, 0 },
-    { 0, 0, 0.0, 0.0, 0ULL, 0.0, 0 }, {{0}}, 0, 0
+    { 0, 0, 0.0, 0.0, 0ULL, 0.0, 0 },
+    NULL, 0, 0,
+    {{0}}, 0, 0
 };
 static int indic__default_cleanup_registered = 0;
 #ifdef _WIN32
@@ -454,6 +492,10 @@ static void indic__spinner_free_custom(struct indic__spinner_state *sp);
 static void indic__default_cleanup(void) {
     indic__cleanup_context(&indic__default_context);
     indic__spinner_free_custom(&indic__default_context.spinner);
+    free(indic__default_context.active_line);
+    indic__default_context.active_line = NULL;
+    indic__default_context.active_line_len = 0;
+    indic__default_context.active_line_cap = 0;
 }
 
 #ifdef _WIN32
@@ -511,6 +553,7 @@ void indic_context_destroy(indic_context *context) {
     if (!context || context == &indic__default_context) return;
     indic__cleanup_context(context);
     indic__spinner_free_custom(&context->spinner);
+    free(context->active_line);
     free(context);
 }
 
@@ -1163,8 +1206,38 @@ static void indic__bar_reset(struct indic__bar_state *bar) {
     bar->has_ema = 0;
 }
 
+static void indic__context_set_active_line(indic_context *context,
+                                           const char *line, size_t len) {
+    if (!line || len == 0) {
+        context->active_line_len = 0;
+        return;
+    }
+    if (len + 1 > context->active_line_cap) {
+        size_t new_cap = context->active_line_cap ? context->active_line_cap : 128;
+        char *grown;
+        while (new_cap < len + 1) {
+            if (new_cap > (size_t)-1 / 2) {
+                new_cap = len + 1;
+                break;
+            }
+            new_cap *= 2;
+        }
+        grown = (char *)realloc(context->active_line, new_cap);
+        if (!grown) {
+            context->active_line_len = 0;
+            return;
+        }
+        context->active_line = grown;
+        context->active_line_cap = new_cap;
+    }
+    memcpy(context->active_line, line, len);
+    context->active_line[len] = '\0';
+    context->active_line_len = len;
+}
+
 static void indic__context_progress_reset_locked(indic_context *context) {
     indic__bar_reset(&context->progress);
+    context->active_line_len = 0;
 }
 
 void indic_context_progress_reset(indic_context *context) {
@@ -1539,6 +1612,7 @@ static void indic__context_progress_emit(
     const struct indic__progress_bytes_info *bytes_info) {
     char line_stack[INDIC__STACK_LINE];
     char *line;
+    size_t line_len = 0;
     int complete = 0;
 
     if (!context) return;
@@ -1546,11 +1620,15 @@ static void indic__context_progress_emit(
     line = indic__format_progress_line(
         &context->progress, context->ansi_on, context->flags,
         indic__context_term_width_locked(context), label, fraction, options,
-        bytes_info, line_stack, sizeof line_stack, &complete, NULL);
+        bytes_info, line_stack, sizeof line_stack, &complete, &line_len);
     if (!line) {
         indic__unlock(&context->lock);
         return;
     }
+    if (context->ansi_on && !complete)
+        indic__context_set_active_line(context, line, line_len);
+    else
+        context->active_line_len = 0;
 
     indic__lock(&indic__output_lock);
     if (context->ansi_on) {
@@ -1828,15 +1906,32 @@ void indic_context_spinner_set_fps(indic_context *context, int fps) {
 
 void indic_context_spinner_tick(indic_context *context, const char *msg) {
     const char *frame;
+    const char *text = msg ? msg : "";
     if (!context) return;
     indic__lock(&context->lock);
     if (context->ansi_on &&
         indic__spinner_should_draw(&context->spinner,
                                    INDIC__SPINNER_DEFAULT_INTERVAL)) {
+        size_t flen, tlen, needed;
+        char stack_buf[INDIC__STACK_LINE];
+        char *buf = stack_buf;
+
         frame = indic__spinner_next_frame(&context->spinner, context->flags);
+        flen = strlen(frame);
+        tlen = strlen(text);
+        needed = flen + 1 + tlen + 1;
+        if (needed > sizeof stack_buf)
+            buf = (char *)malloc(needed);
+        if (buf) {
+            memcpy(buf, frame, flen);
+            buf[flen] = ' ';
+            memcpy(buf + flen + 1, text, tlen + 1);
+            indic__context_set_active_line(context, buf, flen + 1 + tlen);
+            if (buf != stack_buf) free(buf);
+        }
+
         indic__lock(&indic__output_lock);
-        fprintf(indic__output_stream(context), "\r\033[K%s %s",
-                frame, msg ? msg : "");
+        fprintf(indic__output_stream(context), "\r\033[K%s %s", frame, text);
         fflush(indic__output_stream(context));
         indic__unlock(&indic__output_lock);
     }
@@ -1851,6 +1946,7 @@ static void indic__context_spinner_finish(indic_context *context,
     if (!context) return;
     indic__lock(&context->lock);
     indic__spinner_reset(&context->spinner);
+    context->active_line_len = 0;
     indic__lock(&indic__output_lock);
     if (context->ansi_on)
         fprintf(indic__output_stream(context), "\r\033[K%s%s%s %s\n",
@@ -2434,6 +2530,455 @@ void indic_multi_println(indic_multi *multi, const char *msg) {
         indic__unlock(&indic__output_lock);
     }
     indic__unlock(&multi->lock);
+}
+
+/* Status logging helpers */
+static void indic__context_vlog(indic_context *context, const char *symbol,
+                                const char *ascii_symbol, const char *color,
+                                const char *plain_tag, const char *fmt,
+                                va_list ap) {
+    FILE *out;
+    const char *sym;
+    if (!context || !fmt) return;
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    sym = (context->flags & INDIC_FLAG_ASCII) ? ascii_symbol : symbol;
+    indic__lock(&indic__output_lock);
+    if (context->ansi_on) {
+        if (context->active_line_len > 0) fputs("\r\033[K", out);
+        if (context->color_on && color && color[0]) fputs(color, out);
+        fputs(sym, out);
+        if (context->color_on && color && color[0]) fputs(INDIC_RESET, out);
+        fputc(' ', out);
+        vfprintf(out, fmt, ap);
+        fputc('\n', out);
+        if (context->active_line_len > 0 && context->active_line) {
+            fputs(context->active_line, out);
+        }
+    } else {
+        fprintf(out, "[%s] ", plain_tag);
+        vfprintf(out, fmt, ap);
+        fputc('\n', out);
+    }
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+    indic__unlock(&context->lock);
+}
+
+void indic_context_log_info(indic_context *context, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(context, "\xE2\x84\xB9", "i", INDIC_CYAN, "info",
+                        fmt, ap);
+    va_end(ap);
+}
+
+void indic_context_log_warn(indic_context *context, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(context, "!", "!", INDIC_YELLOW, "warn", fmt, ap);
+    va_end(ap);
+}
+
+void indic_context_log_error(indic_context *context, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(context, "\xE2\x9C\x98", "x", INDIC_RED, "error",
+                        fmt, ap);
+    va_end(ap);
+}
+
+void indic_context_log_ok(indic_context *context, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(context, "\xE2\x9C\x94", "+", INDIC_GREEN, "ok",
+                        fmt, ap);
+    va_end(ap);
+}
+
+void indic_log_info(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(&indic__default_context, "\xE2\x84\xB9", "i",
+                        INDIC_CYAN, "info", fmt, ap);
+    va_end(ap);
+}
+
+void indic_log_warn(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(&indic__default_context, "!", "!", INDIC_YELLOW,
+                        "warn", fmt, ap);
+    va_end(ap);
+}
+
+void indic_log_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(&indic__default_context, "\xE2\x9C\x98", "x",
+                        INDIC_RED, "error", fmt, ap);
+    va_end(ap);
+}
+
+void indic_log_ok(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    indic__context_vlog(&indic__default_context, "\xE2\x9C\x94", "+",
+                        INDIC_GREEN, "ok", fmt, ap);
+    va_end(ap);
+}
+
+/* Layout primitives */
+static void indic__repeat_glyph(FILE *out, const char *glyph, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) fputs(glyph, out);
+}
+
+void indic_context_hr(indic_context *context, const char *title) {
+    FILE *out;
+    int term_width, width, color_on;
+    const char *glyph;
+
+    if (!context) return;
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    term_width = indic__context_term_width_locked(context);
+    width = term_width > 1 ? term_width - 1 : 1;
+    color_on = context->color_on != 0;
+    glyph = (context->flags & INDIC_FLAG_ASCII) ? "-" : "\xE2\x94\x80";
+
+    indic__lock(&indic__output_lock);
+    if (context->ansi_on && context->active_line_len > 0)
+        fputs("\r\033[K", out);
+    if (!title || !title[0]) {
+        if (color_on) fputs(INDIC_DIM, out);
+        indic__repeat_glyph(out, glyph, (size_t)width);
+        if (color_on) fputs(INDIC_RESET, out);
+    } else {
+        size_t title_cols = indic__label_cols(title);
+        size_t lead = width >= 6 ? 2 : 0;
+        size_t avail_title = (size_t)width > lead + 2 ? (size_t)width - lead - 2 : 0;
+        size_t used_cols = title_cols <= avail_title ? title_cols : avail_title;
+        size_t title_bytes = indic__utf8_prefix_bytes(title, used_cols);
+        size_t trail = (size_t)width > lead + used_cols + 2
+                           ? (size_t)width - lead - used_cols - 2
+                           : 0;
+
+        if (lead > 0) {
+            if (color_on) fputs(INDIC_DIM, out);
+            indic__repeat_glyph(out, glyph, lead);
+            if (color_on) fputs(INDIC_RESET, out);
+            fputc(' ', out);
+        }
+        if (color_on) fputs(INDIC_BOLD, out);
+        fwrite(title, 1, title_bytes, out);
+        if (color_on) fputs(INDIC_RESET, out);
+        if (trail > 0) {
+            fputc(' ', out);
+            if (color_on) fputs(INDIC_DIM, out);
+            indic__repeat_glyph(out, glyph, trail);
+            if (color_on) fputs(INDIC_RESET, out);
+        }
+    }
+    fputc('\n', out);
+    if (context->ansi_on && context->active_line_len > 0 &&
+        context->active_line) {
+        fputs(context->active_line, out);
+    }
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+    indic__unlock(&context->lock);
+}
+
+void indic_hr(const char *title) {
+    indic_context_hr(&indic__default_context, title);
+}
+
+static void indic__print_padded_cell(FILE *out, const char *text,
+                                     size_t col_width) {
+    const char *s = text ? text : "";
+    size_t cols = indic__label_cols(s);
+    size_t i;
+    if (cols <= col_width) {
+        fputs(s, out);
+        for (i = cols; i < col_width; i++) fputc(' ', out);
+    } else if (col_width >= 4) {
+        size_t bytes = indic__utf8_prefix_bytes(s, col_width - 3);
+        fwrite(s, 1, bytes, out);
+        fputs("...", out);
+    } else {
+        size_t bytes = indic__utf8_prefix_bytes(s, col_width);
+        fwrite(s, 1, bytes, out);
+    }
+}
+
+void indic_context_kv(indic_context *context, const char *const *keys,
+                      const char *const *values, size_t count) {
+    FILE *out;
+    size_t max_key = 0, i;
+    int term_width, max_cols, color_on;
+
+    if (!context || !keys || !values || count == 0) return;
+    for (i = 0; i < count; i++) {
+        size_t kc = keys[i] ? indic__label_cols(keys[i]) : 0;
+        if (kc > max_key) max_key = kc;
+    }
+
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    term_width = indic__context_term_width_locked(context);
+    max_cols = term_width > 1 ? term_width - 1 : 1;
+    color_on = context->color_on != 0;
+    if (max_key + 4 > (size_t)max_cols && max_cols > 6)
+        max_key = (size_t)max_cols / 3;
+
+    indic__lock(&indic__output_lock);
+    if (context->ansi_on && context->active_line_len > 0)
+        fputs("\r\033[K", out);
+    for (i = 0; i < count; i++) {
+        size_t val_budget = (size_t)max_cols > max_key + 3
+                                ? (size_t)max_cols - max_key - 3
+                                : 1;
+        const char *val = values[i] ? values[i] : "";
+        size_t val_cols = indic__label_cols(val);
+
+        if (color_on) fputs(INDIC_DIM, out);
+        indic__print_padded_cell(out, keys[i] ? keys[i] : "", max_key);
+        fputs(" : ", out);
+        if (color_on) fputs(INDIC_RESET, out);
+
+        if (val_cols <= val_budget) {
+            fputs(val, out);
+        } else {
+            indic__print_padded_cell(out, val, val_budget);
+        }
+        fputc('\n', out);
+    }
+    if (context->ansi_on && context->active_line_len > 0 &&
+        context->active_line) {
+        fputs(context->active_line, out);
+    }
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+    indic__unlock(&context->lock);
+}
+
+void indic_kv(const char *const *keys, const char *const *values,
+              size_t count) {
+    indic_context_kv(&indic__default_context, keys, values, count);
+}
+
+void indic_context_table(indic_context *context, const char *const *headers,
+                         const char *const *rows, size_t num_rows,
+                         size_t num_cols) {
+    FILE *out;
+    size_t stack_widths[16];
+    size_t *widths = stack_widths;
+    size_t r, c, total_width = 0, sep_total;
+    int term_width, max_cols, color_on, ascii;
+    const char *vbar, *hbar, *cross;
+
+    if (!context || num_cols == 0) return;
+    if (num_cols > 16) {
+        widths = (size_t *)calloc(num_cols, sizeof *widths);
+        if (!widths) return;
+    } else {
+        memset(widths, 0, num_cols * sizeof *widths);
+    }
+
+    for (c = 0; c < num_cols; c++) {
+        if (headers && headers[c]) {
+            size_t w = indic__label_cols(headers[c]);
+            if (w > widths[c]) widths[c] = w;
+        }
+        if (rows) {
+            for (r = 0; r < num_rows; r++) {
+                const char *cell = rows[r * num_cols + c];
+                if (cell) {
+                    size_t w = indic__label_cols(cell);
+                    if (w > widths[c]) widths[c] = w;
+                }
+            }
+        }
+        if (widths[c] < 1) widths[c] = 1;
+        total_width += widths[c];
+    }
+
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    term_width = indic__context_term_width_locked(context);
+    max_cols = term_width > 1 ? term_width - 1 : 1;
+    color_on = context->color_on != 0;
+    ascii = (context->flags & INDIC_FLAG_ASCII) != 0;
+    vbar = ascii ? " | " : " \xE2\x94\x82 ";
+    hbar = ascii ? "-" : "\xE2\x94\x80";
+    cross = ascii ? "-+-" : "\xE2\x94\x80\xE2\x94\xBC\xE2\x94\x80";
+
+    sep_total = num_cols > 1 ? (num_cols - 1) * 3 : 0;
+    while (total_width + sep_total > (size_t)max_cols) {
+        size_t max_c = 0;
+        for (c = 1; c < num_cols; c++) {
+            if (widths[c] > widths[max_c]) max_c = c;
+        }
+        if (widths[max_c] <= 1) break;
+        widths[max_c]--;
+        total_width--;
+    }
+
+    indic__lock(&indic__output_lock);
+    if (context->ansi_on && context->active_line_len > 0)
+        fputs("\r\033[K", out);
+
+    if (headers) {
+        if (color_on) fputs(INDIC_BOLD, out);
+        for (c = 0; c < num_cols; c++) {
+            if (c > 0) fputs(vbar, out);
+            indic__print_padded_cell(out, headers[c], widths[c]);
+        }
+        if (color_on) fputs(INDIC_RESET, out);
+        fputc('\n', out);
+
+        if (color_on) fputs(INDIC_DIM, out);
+        for (c = 0; c < num_cols; c++) {
+            if (c > 0) fputs(cross, out);
+            indic__repeat_glyph(out, hbar, widths[c]);
+        }
+        if (color_on) fputs(INDIC_RESET, out);
+        fputc('\n', out);
+    }
+
+    if (rows) {
+        for (r = 0; r < num_rows; r++) {
+            for (c = 0; c < num_cols; c++) {
+                if (c > 0) fputs(vbar, out);
+                indic__print_padded_cell(out, rows[r * num_cols + c], widths[c]);
+            }
+            fputc('\n', out);
+        }
+    }
+
+    if (context->ansi_on && context->active_line_len > 0 &&
+        context->active_line) {
+        fputs(context->active_line, out);
+    }
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+    indic__unlock(&context->lock);
+    if (widths != stack_widths) free(widths);
+}
+
+void indic_table(const char *const *headers, const char *const *rows,
+                 size_t num_rows, size_t num_cols) {
+    indic_context_table(&indic__default_context, headers, rows, num_rows,
+                        num_cols);
+}
+
+/* Interactive prompts */
+int indic_context_confirm(indic_context *context, const char *prompt,
+                          int default_yes) {
+    FILE *out;
+    char line[128];
+    size_t i = 0;
+    char c;
+
+    if (!context) return -1;
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    indic__lock(&indic__output_lock);
+    if (context->ansi_on && context->active_line_len > 0)
+        fputs("\r\033[K", out);
+    fprintf(out, "%s %s ", prompt ? prompt : "Continue?",
+            default_yes ? "[Y/n]" : "[y/N]");
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+    indic__unlock(&context->lock);
+
+    if (!fgets(line, sizeof line, stdin)) return -1;
+    while (line[i] == ' ' || line[i] == '\t') i++;
+    c = line[i];
+    if (c == '\0' || c == '\n' || c == '\r')
+        return default_yes ? 1 : 0;
+    if (c == 'y' || c == 'Y') return 1;
+    if (c == 'n' || c == 'N') return 0;
+    return default_yes ? 1 : 0;
+}
+
+int indic_confirm(const char *prompt, int default_yes) {
+    return indic_context_confirm(&indic__default_context, prompt, default_yes);
+}
+
+int indic_context_prompt_secret(indic_context *context, const char *prompt,
+                                char *buf, size_t buf_size) {
+    FILE *out;
+    size_t len;
+    int tty_in = 0;
+#ifdef _WIN32
+    HANDLE h_in = INVALID_HANDLE_VALUE;
+    DWORD old_mode = 0;
+#else
+    struct termios oldt, newt;
+#endif
+
+    if (!context || !buf || buf_size == 0) return -1;
+    buf[0] = '\0';
+
+    indic__lock(&context->lock);
+    out = indic__output_stream(context);
+    indic__lock(&indic__output_lock);
+    if (context->ansi_on && context->active_line_len > 0)
+        fputs("\r\033[K", out);
+    if (prompt) fputs(prompt, out);
+    fflush(out);
+    indic__unlock(&indic__output_lock);
+    indic__unlock(&context->lock);
+
+#ifdef _WIN32
+    h_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (h_in != INVALID_HANDLE_VALUE && GetConsoleMode(h_in, &old_mode)) {
+        tty_in = 1;
+        SetConsoleMode(h_in, old_mode & ~(DWORD)ENABLE_ECHO_INPUT);
+    }
+#else
+    if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &oldt) == 0) {
+        tty_in = 1;
+        newt = oldt;
+        newt.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    }
+#endif
+
+    if (!fgets(buf, (int)buf_size, stdin)) {
+#ifdef _WIN32
+        if (tty_in) SetConsoleMode(h_in, old_mode);
+#else
+        if (tty_in) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+#endif
+        buf[0] = '\0';
+        return -1;
+    }
+
+#ifdef _WIN32
+    if (tty_in) SetConsoleMode(h_in, old_mode);
+#else
+    if (tty_in) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+#endif
+
+    if (tty_in) {
+        indic__lock(&indic__output_lock);
+        fputc('\n', out);
+        fflush(out);
+        indic__unlock(&indic__output_lock);
+    }
+
+    len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+        buf[--len] = '\0';
+    return 0;
+}
+
+int indic_prompt_secret(const char *prompt, char *buf, size_t buf_size) {
+    return indic_context_prompt_secret(&indic__default_context, prompt, buf,
+                                       buf_size);
 }
 
 #ifdef __cplusplus
